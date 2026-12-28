@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>nvctl — Native Windows GPU Control Utility</title>
+  <meta name="description" content="Lightweight, native Windows GPU control utility for NVIDIA GeForce & RTX cards. Interactive V/F undervolting, overclocking, firmware fan curves, anti-cheat-safe driver FPS cap, ETW overlay, and CLI in a single Rust executable." />
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Navbar -->
+  <header class="navbar">
+    <div class="container nav-inner">
+      <a class="brand" href="#">
+        <img src="assets/favicon.svg" alt="nvctl logo" />
+        <span>nvctl</span>
+        <span class="version-pill">v0.1.0</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#screenshots">Screenshots</a>
+        <a href="#capabilities">Capabilities</a>
+        <a href="#cli">CLI</a>
+        <a href="#install">Install</a>
+      </nav>
+      <div class="nav-actions">
+        <a class="btn btn-secondary btn-sm" href="https://github.com/astralhash/nvctl" target="_blank" rel="noopener">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/></svg>
+          GitHub
+        </a>
+        <a class="btn btn-primary btn-sm" href="https://github.com/astralhash/nvctl/releases/latest" target="_blank" rel="noopener">
+          Download
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container">
+        <div class="eyebrow">
+          <span class="eyebrow-dot"></span>
+          Native Rust + GPUI &middot; Single Executable &middot; Zero Bloat
+        </div>
+        <h1>
+          Precision GPU Control for
+          <span class="accent-text">GeForce &amp; RTX.</span>
+        </h1>
+        <p class="hero-sub">
+          A fast, zero-bloat Windows utility combining interactive V/F undervolting, overclocking,
+          GPU firmware fan curves, anti-cheat-safe driver FPS limiting, an ETW performance overlay,
+          FurMark auto-tuning, and a full CLI.
+        </p>
+
+        <div class="hero-cta">
+          <a class="btn btn-primary" href="https://github.com/astralhash/nvctl/releases/download/0.1.0/nvctl.exe">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            Download nvctl.exe (v0.1.0)
+          </a>
+          <a class="btn btn-secondary" href="https://github.com/astralhash/nvctl" target="_blank" rel="noopener">
+            View Source on GitHub
+          </a>
+        </div>
+
+        <div class="spec-strip">
+          <span>Windows 10 / 11 (x64)</span>
+          <span>NVML + NVAPI + ETW</span>
+          <span>No DLL Injection</span>
+          <span>MIT License</span>
+        </div>
+
+        <!-- Interactive Annotated Hero Screenshot -->
+        <div class="hero-stage">
+          <div class="hotspot-bar" role="group" aria-label="Inspect UI regions">
+            <button class="hotspot-pill active" type="button" data-hotspot="all">
+              <span class="pill-dot"></span>Full Interface
+            </button>
+            <button class="hotspot-pill" type="button" data-hotspot="telemetry">
+              <span class="pill-dot"></span>Telemetry &amp; Presets
+            </button>
+            <button class="hotspot-pill" type="button" data-hotspot="sliders">
+              <span class="pill-dot"></span>OC &amp; Power Sliders
+            </button>
+            <button class="hotspot-pill" type="button" data-hotspot="vf">
+              <span class="pill-dot"></span>V/F Curve Undervolt
+            </button>
+            <button class="hotspot-pill" type="button" data-hotspot="autotune">
+              <span class="pill-dot"></span>FurMark Auto-Tune
+            </button>
+          </div>
+
+          <div class="screenshot-frame">
+            <img
+              src="assets/nvctl-hero.png"
+              alt="nvctl GPU Control main window showing NVIDIA GeForce RTX 5060 Ti telemetry, overclocking sliders, interactive V/F undervolt curve, and Auto-Tune controls"
+              data-lightbox
+            />
+            <div id="hero-highlight" class="hero-highlight" aria-hidden="true"></div>
+          </div>
+
+          <div class="hero-caption">
+            <span id="hero-caption-text">
+              <strong>Full Control Surface:</strong> Live GPU telemetry, V/F curve undervolting, firmware fan control, driver FPS cap, presets, and FurMark auto-tuning in one native GPUI window.
+            </span>
+            <span class="zoom-hint">Click image to zoom</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Feature Spotlights with Cropped Screenshots -->
+    <section id="screenshots" class="section">
+      <div class="container">
+        <div class="section-header">
+          <div class="section-kicker">Feature Walkthrough</div>
+          <h2>Every control built for speed and clarity.</h2>
+          <p>
+            No clunky skins, no background telemetry bloat. Click any screenshot below to inspect it at full native resolution.
+          </p>
+        </div>
+
+        <div class="spotlight-list">
+          <!-- 1. Interactive V/F Curve -->
+          <article class="spotlight-card">
+            <div class="spotlight-copy">
+              <span class="spotlight-badge badge-cyan">Interactive V/F Grid</span>
+              <h3>Visual V/F Undervolting in Two Drags</h3>
+              <p>
+                See your stock vs. tuned voltage-frequency curve directly on a live <code>MHz &times; mV</code> grid, with instant estimated voltage savings at your boost cap.
+              </p>
+              <ul class="feature-bullets">
+                <li><strong>Drag the curve</strong> left or right to shift Core Offset in <code>5 MHz</code> steps.</li>
+                <li><strong>Drag the red curtain</strong> from the right edge to set a Max Clock Cap in <code>15 MHz</code> steps (drag back to unlock).</li>
+                <li><strong>Live operating dot &amp; trail:</strong> Watch real-time <code>(MHz, mV)</code> movement with an optional history trail toggle.</li>
+              </ul>
+            </div>
+            <div class="spotlight-media">
+              <img
+                src="assets/feature-vf-curve.png"
+                alt="Interactive V/F Curve Grid showing +250 MHz core offset, 2850 MHz cap curtain, and estimated -80 mV undervolt savings"
+                loading="lazy"
+                data-lightbox
+              />
+            </div>
+          </article>
+
+          <!-- 2. Telemetry, Presets & Startup -->
+          <article class="spotlight-card reverse">
+            <div class="spotlight-copy">
+              <span class="spotlight-badge badge-green">Live Telemetry &amp; Workflow</span>
+              <h3>Real-Time Efficiency, Presets &amp; Startup</h3>
+              <p>
+                Monitor every critical GPU sensor at a glance and measure whether your undervolt actually improves gaming efficiency.
+              </p>
+              <ul class="feature-bullets">
+                <li><strong>Live FPS / Watt tracking:</strong> Clicking <strong>Reset</strong> captures a stock baseline so you see live <code>% vs stock</code> efficiency gain as you tune.</li>
+                <li><strong>Named presets:</strong> Save, overwrite, load, and delete JSON profiles in <code>%APPDATA%\nvctl\</code>.</li>
+                <li><strong>Apply on Startup:</strong> One-click elevated Windows Scheduled Task re-applies your active profile on logon <em>and</em> wake from sleep.</li>
+              </ul>
+            </div>
+            <div class="spotlight-media">
+              <img
+                src="assets/feature-telemetry.png"
+                alt="nvctl header bar with GPU model, Driver version, Save/Load presets, Overlay toggle, Apply on Startup, and 7 live telemetry tiles"
+                loading="lazy"
+                data-lightbox
+              />
+            </div>
+          </article>
+
+          <!-- 3. Overclocking Sliders -->
+          <article class="spotlight-card">
+            <div class="spotlight-copy">
+              <span class="spotlight-badge badge-green">Exact Tuning</span>
+              <h3>Sliders + Direct Numeric Entry</h3>
+              <p>
+                Dial in Core Offset, Memory Offset (1:1), Power Limit (W), Core Voltage Boost (%), and Max Clock Cap (MHz) without fighting finicky sliders.
+              </p>
+              <ul class="feature-bullets">
+                <li><strong>Type exact values</strong> into any field and tab cleanly across parameters.</li>
+                <li><strong>Active vs. staged readout:</strong> Always see what is currently applied on hardware alongside your pending adjustments.</li>
+                <li><strong>Built-in safety interlocks:</strong> Core Voltage Boost automatically disables while a Max Clock Cap undervolt is active.</li>
+              </ul>
+            </div>
+            <div class="spotlight-media">
+              <img
+                src="assets/feature-sliders.png"
+                alt="Overclocking, Voltage and Power Limit sliders for Core Offset, Memory Offset, Power Limit, Core Voltage Boost, and Max Clock Cap"
+                loading="lazy"
+                data-lightbox
+              />
+            </div>
+          </article>
+
+          <!-- 4. FurMark Auto-Tune -->
+          <article class="spotlight-card reverse">
+            <div class="spotlight-copy">
+              <span class="spotlight-badge badge-cyan">Automated Stress Tuning</span>
+              <h3>Crash-Safe FurMark 2 Auto-Tuner</h3>
+              <p>
+                Let <code>nvctl</code> step through stable clocks automatically using optional Geeks3D FurMark 2 bursts.
+              </p>
+              <ul class="feature-bullets">
+                <li><strong>Four tuning targets:</strong> Core OC, Memory OC, Core + Mem, or dedicated <strong>V/F Undervolt</strong>.</li>
+                <li><strong>Full step logging:</strong> Every 10-second run is logged to <code>autotune.log</code> with pass/fail telemetry.</li>
+                <li><strong>Automatic crash recovery:</strong> Persists state before each step and scales back safely if a run crashes or reboots the PC.</li>
+              </ul>
+            </div>
+            <div class="spotlight-media">
+              <img
+                src="assets/feature-autotune.png"
+                alt="Auto-Tune 10s FurMark bar with Core, Mem, Core + Mem, and V/F Undervolt modes plus status confirmation bar"
+                loading="lazy"
+                data-lightbox
+              />
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Additional Capabilities Bento -->
+    <section id="capabilities" class="section">
+      <div class="container">
+        <div class="section-header centered">
+          <div class="section-kicker">Beyond Overclocking</div>
+          <h2>Fans, FPS Limiting &amp; ETW Overlay Included.</h2>
+          <p>
+            Replace three separate tray utilities with one clean, anti-cheat-friendly executable.
+          </p>
+        </div>
+
+        <div class="bento-grid">
+          <article class="bento-card">
+            <div class="bento-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 12c-2-2.67-4-4-6-4a4 4 0 1 0 0 8c2 0 4-1.33 6-4Zm0 0c2 2.67 4 4 6 4a4 4 0 0 0 0-8c-2 0-4 1.33-6 4Z"/><circle cx="12" cy="12" r="2"/></svg>
+            </div>
+            <h3>Hardware Firmware Fan Curves</h3>
+            <p>
+              Edit and upload a 3-point fan curve directly to GPU firmware. It keeps running even after <code>nvctl</code> exits, preserves VBIOS 0-RPM fan stop below P1, and automatically backs up your stock factory curve for one-click restore.
+            </p>
+            <div class="bento-meta">
+              <span class="chip">Firmware 3-Point</span>
+              <span class="chip">0-RPM Preserved</span>
+              <span class="chip">Auto &amp; Manual %</span>
+            </div>
+          </article>
+
+          <article class="bento-card">
+            <div class="bento-icon cyan" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+            </div>
+            <h3>Anti-Cheat-Safe FPS Limiter</h3>
+            <p>
+              Sets the native NVIDIA driver Frame Rate Limiter (FRL) and Low Latency Mode directly via NVAPI Driver Settings (DRS). Smooth frametimes with zero hooks and zero DLL injection.
+            </p>
+            <div class="bento-meta">
+              <span class="chip">NVAPI DRS</span>
+              <span class="chip">Low Latency Mode</span>
+              <span class="chip">No DLL Hooks</span>
+            </div>
+          </article>
+
+          <article class="bento-card">
+            <div class="bento-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M7 12l3-3 3 2 4-4"/><path d="M8 20h8"/></svg>
+            </div>
+            <h3>ETW Performance Overlay</h3>
+            <p>
+              Standalone, click-through transparent HUD toggled via <code>Ctrl+Shift+O</code> or the system tray. Measures FPS and frametimes through Windows ETW (<code>DxgKrnl</code>) with DLSS / Frame Generation flip-plane awareness.
+            </p>
+            <div class="bento-meta">
+              <span class="chip">DxgKrnl ETW</span>
+              <span class="chip">DLSS FG Aware</span>
+              <span class="chip">Ctrl+Shift+O</span>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Scriptable CLI -->
+    <section id="cli" class="section">
+      <div class="container">
+        <div class="section-header">
+          <div class="section-kicker">Full CLI Support</div>
+          <h2>Script every setting from PowerShell.</h2>
+          <p>
+            Pass arguments to the exact same <code>nvctl.exe</code> binary to automate profiles, fan curves, FPS caps, or multi-GPU telemetry.
+          </p>
+        </div>
+
+        <div class="cli-shell">
+          <div class="cli-topbar">
+            <div class="cli-tabs" role="tablist" aria-label="CLI examples">
+              <button class="cli-tab active" type="button" data-cli="undervolt">Undervolt &amp; OC</button>
+              <button class="cli-tab" type="button" data-cli="fan">Firmware Fan</button>
+              <button class="cli-tab" type="button" data-cli="fps">FPS &amp; Overlay</button>
+              <button class="cli-tab" type="button" data-cli="profiles">Presets &amp; Startup</button>
+              <button class="cli-tab" type="button" data-cli="autotune">Auto-Tune</button>
+            </div>
+            <button id="cli-copy-btn" class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre class="cli-body"><code id="cli-code"></code></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- Install & Requirements -->
+    <section id="install" class="section">
+      <div class="container">
+        <div class="section-header centered">
+          <div class="section-kicker">Get Started</div>
+          <h2>Download the single binary or build from source.</h2>
+          <p>
+            No installer required. Run <code>nvctl.exe</code> directly — it requests Administrator elevation automatically via Windows UAC.
+          </p>
+        </div>
+
+        <div class="install-grid">
+          <div class="install-card">
+            <h3>Prebuilt Release</h3>
+            <p>
+              Grab the latest standalone x64 Windows executable from GitHub Releases. Configs, presets, and your factory fan backup live cleanly in <code>%APPDATA%\nvctl\</code>.
+            </p>
+            <div style="display:flex; flex-wrap:wrap; gap:0.7rem; margin-top:auto;">
+              <a class="btn btn-primary" href="https://github.com/astralhash/nvctl/releases/download/0.1.0/nvctl.exe">
+                Download nvctl.exe (v0.1.0)
+              </a>
+              <a class="btn btn-secondary" href="https://github.com/astralhash/nvctl/releases" target="_blank" rel="noopener">
+                All Releases
+              </a>
+            </div>
+          </div>
+
+          <div class="install-card">
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:0.75rem;">
+              <h3>Build from Source</h3>
+              <button class="copy-btn" type="button" data-copy-target="build-cmd">Copy</button>
+            </div>
+            <p>
+              Requires the Rust toolchain (edition 2024 / Rust 1.85+) on Windows.
+            </p>
+            <pre class="code-block"><code id="build-cmd">git clone https://github.com/astralhash/nvctl.git
+cd nvctl
+cargo build --release
+.\target\release\nvctl.exe</code></pre>
+          </div>
+        </div>
+
+        <div class="req-list">
+          <div class="req-item">
+            <strong>Operating System</strong>
+            <span>Windows 10 / 11 (x64) with UAC elevation</span>
+          </div>
+          <div class="req-item">
+            <strong>Graphics Hardware</strong>
+            <span>NVIDIA GeForce / RTX with official drivers (<code>nvml.dll</code> &amp; <code>nvapi64.dll</code>)</span>
+          </div>
+          <div class="req-item">
+            <strong>Optional Auto-Tune</strong>
+            <span>Geeks3D FurMark 2 (on <code>PATH</code> or via <code>--furmark</code>)</span>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Footer -->
+  <footer class="footer">
+    <div class="container">
+      <div class="footer-top">
+        <div class="brand" style="font-size:0.98rem;">
+          <img src="assets/favicon.svg" alt="" style="width:24px; height:24px;" />
+          <span>nvctl</span>
+        </div>
+        <div class="footer-links">
+          <a href="https://github.com/astralhash/nvctl" target="_blank" rel="noopener">Repository</a>
+          <a href="https://github.com/astralhash/nvctl/releases" target="_blank" rel="noopener">Releases</a>
+          <a href="https://github.com/astralhash/nvctl/issues" target="_blank" rel="noopener">Issues</a>
+          <a href="https://github.com/astralhash/nvctl/blob/master/LICENSE" target="_blank" rel="noopener">MIT License</a>
+        </div>
+      </div>
+      <p class="disclaimer">
+        <strong>Use entirely at your own risk.</strong> Modifying GPU clocks, voltages, power limits, firmware fan curves, or driver settings can cause system instability, crashes, data loss, or hardware damage. Provided "as is", without warranty of any kind. NVIDIA&reg;, GeForce&reg;, RTX&trade;, and DLSS&trade; are trademarks or registered trademarks of NVIDIA Corporation. <code>nvctl</code> is an independent open-source project and is not affiliated with or endorsed by NVIDIA Corporation.
+      </p>
+    </div>
+  </footer>
+
+  <!-- Lightbox -->
+  <div id="lightbox" class="lightbox" role="dialog" aria-modal="true" aria-label="Screenshot preview">
+    <div class="lightbox-inner">
+      <img id="lightbox-img" src="" alt="" />
+      <div class="lightbox-bar">
+        <span id="lightbox-caption"></span>
+        <button id="lightbox-close" class="lightbox-close" type="button">Close (Esc)</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

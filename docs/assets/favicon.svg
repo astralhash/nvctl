@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#181e2a"/>
+      <stop offset="100%" stop-color="#0b0e14"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#4e6b36"/>
+      <stop offset="100%" stop-color="#273040"/>
+    </linearGradient>
+    <linearGradient id="blade" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#88d100"/>
+      <stop offset="100%" stop-color="#5ea300"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#bg)" stroke="url(#rim)" stroke-width="2.2"/>
+  <circle cx="32" cy="32" r="22" fill="#090c11" stroke="#273040" stroke-width="2"/>
+  <!-- Cyan telemetry accent arc (top-right) -->
+  <path d="M 27.5 10.5 A 22 22 0 0 1 53.3 26.5" fill="none" stroke="#38bdf8" stroke-width="2.4" stroke-linecap="round"/>
+  <!-- 5 swept turbine blades -->
+  <g transform="translate(32 32)" fill="url(#blade)">
+    <path d="M 3,-5 C 10,-9 16,-15 19,-7 C 16,-2 10,-1 5,-1 Z" transform="rotate(0)"/>
+    <path d="M 3,-5 C 10,-9 16,-15 19,-7 C 16,-2 10,-1 5,-1 Z" transform="rotate(72)"/>
+    <path d="M 3,-5 C 10,-9 16,-15 19,-7 C 16,-2 10,-1 5,-1 Z" transform="rotate(144)"/>
+    <path d="M 3,-5 C 10,-9 16,-15 19,-7 C 16,-2 10,-1 5,-1 Z" transform="rotate(216)"/>
+    <path d="M 3,-5 C 10,-9 16,-15 19,-7 C 16,-2 10,-1 5,-1 Z" transform="rotate(288)"/>
+  </g>
+  <circle cx="32" cy="32" r="6.2" fill="#171b24" stroke="#76b900" stroke-width="1.6"/>
+  <circle cx="32" cy="32" r="2.2" fill="#76b900"/>
+</svg>
