@@ -1,0 +1,974 @@
+use crate::etw::{FrameMetrics, PresentTracer};
+use crate::gpu::GpuController;
+use crate::metrics::{
+    CpuMonitor, ForegroundProcess, inspect_process, is_excluded_process, query_foreground_pid,
+};
+use crate::tray;
+use anyhow::Result;
+use gpui::{
+    App, Bounds, Context, IntoElement, ParentElement, PathBuilder, Render, Styled, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, canvas, div, point,
+    prelude::*, px, rgb, rgba, size,
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::ffi::c_void;
+use std::os::windows::process::CommandExt;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+};
+use windows::core::PCWSTR;
+
+const HUD_TEXT: u32 = 0xe6edf3;
+const HUD_MUTED: u32 = 0x9aa4b8;
+const HUD_ACCENT: u32 = 0x76b900;
+const HUD_CYAN: u32 = 0x38bdf8;
+const HUD_WARN: u32 = 0xf59e0b;
+
+const OVERLAY_W: f32 = 344.0;
+const OVERLAY_H: f32 = 228.0;
+const GRAPH_W: f32 = 320.0;
+const GRAPH_H: f32 = 52.0;
+
+#[derive(Clone)]
+pub struct OverlayHandle {
+    hwnd: Arc<AtomicIsize>,
+    visible: Arc<AtomicBool>,
+}
+
+impl OverlayHandle {
+    pub fn new() -> Self {
+        Self {
+            hwnd: Arc::new(AtomicIsize::new(0)),
+            visible: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible.load(Ordering::Relaxed)
+    }
+
+    pub fn set_visible(&self, show: bool) {
+        self.visible.store(show, Ordering::SeqCst);
+        let raw = self.hwnd.load(Ordering::SeqCst);
+        if raw != 0 {
+            let hwnd = HWND(raw as *mut _);
+            unsafe {
+                if show {
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                } else {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+        }
+    }
+
+    pub fn toggle(&self) {
+        let next = !self.visible.load(Ordering::SeqCst);
+        self.set_visible(next);
+    }
+
+    /// Re-asserts HWND_TOPMOST and top-left anchor `(16, 16)` without activating or stealing focus.
+    /// Recovers the overlay if a game switches windowed/fullscreen or changes display resolution.
+    pub fn reassert_topmost(&self) {
+        if !self.visible.load(Ordering::Relaxed) {
+            return;
+        }
+        let raw = self.hwnd.load(Ordering::Relaxed);
+        if raw != 0 {
+            let hwnd = HWND(raw as *mut _);
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    16,
+                    16,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct OverlayData {
+    // GPU
+    temp_c: u32,
+    gpu_util_pct: u32,
+    core_mhz: u32,
+    mem_mhz: u32,
+    vram_used_mb: u64,
+    vram_total_mb: u64,
+    power_w: f32,
+    fan_pct: u32,
+    fan_rpm: u32,
+    // CPU
+    cpu_pct: f32,
+    // Foreground app & ETW frames
+    fg: ForegroundProcess,
+    frames: FrameMetrics,
+    etw_status: Option<String>,
+}
+
+const OVERLAY_MUTEX_NAME: &str = "Local\\nvctl-overlay-singleton";
+const OVERLAY_SHM_NAME: &str = "Local\\nvctl-overlay-live";
+const OVERLAY_SHM_MAGIC: u32 = 0x4E56_4C56; // "NVLV"
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct OverlayLiveShared {
+    magic: u32,
+    timestamp_ms: u64,
+    displayed_fps: f32,
+    real_fps: f32,
+    exe_len: u32,
+    exe_name: [u8; 64],
+}
+
+fn epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Zero-disk-I/O Windows named shared memory publisher so the standalone `nvctl overlay`
+/// process can stream its live ETW FPS + tracked exe name to the main `nvctl` GUI.
+struct OverlayLivePublisher {
+    mapping: *mut c_void,
+    view: *mut OverlayLiveShared,
+}
+
+unsafe impl Send for OverlayLivePublisher {}
+unsafe impl Sync for OverlayLivePublisher {}
+
+impl OverlayLivePublisher {
+    fn create() -> Option<Self> {
+        const PAGE_READWRITE: u32 = 0x04;
+        const FILE_MAP_WRITE: u32 = 0x0002;
+        const INVALID_HANDLE: *mut c_void = -1isize as *mut c_void;
+
+        let name: Vec<u16> = OVERLAY_SHM_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let k32 = libloading::Library::new("kernel32.dll").ok()?;
+            let create_map = k32
+                .get::<unsafe extern "system" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    u32,
+                    u32,
+                    u32,
+                    *const u16,
+                ) -> *mut c_void>(b"CreateFileMappingW\0")
+                .ok()?;
+            let map_view = k32
+                .get::<unsafe extern "system" fn(*mut c_void, u32, u32, u32, usize) -> *mut c_void>(
+                    b"MapViewOfFile\0",
+                )
+                .ok()?;
+            let close_handle = k32
+                .get::<unsafe extern "system" fn(*mut c_void) -> i32>(b"CloseHandle\0")
+                .ok()?;
+
+            let sz = std::mem::size_of::<OverlayLiveShared>() as u32;
+            let mapping = create_map(INVALID_HANDLE, std::ptr::null_mut(), PAGE_READWRITE, 0, sz, name.as_ptr());
+            if mapping.is_null() {
+                return None;
+            }
+            let view = map_view(mapping, FILE_MAP_WRITE, 0, 0, sz as usize) as *mut OverlayLiveShared;
+            if view.is_null() {
+                let _ = close_handle(mapping);
+                return None;
+            }
+            Some(Self { mapping, view })
+        }
+    }
+
+    fn publish(&self, displayed_fps: f32, real_fps: f32, exe: &str) {
+        let mut buf = [0u8; 64];
+        let bytes = exe.as_bytes();
+        let len = bytes.len().min(buf.len());
+        buf[..len].copy_from_slice(&bytes[..len]);
+        let snapshot = OverlayLiveShared {
+            magic: OVERLAY_SHM_MAGIC,
+            timestamp_ms: epoch_ms(),
+            displayed_fps,
+            real_fps,
+            exe_len: len as u32,
+            exe_name: buf,
+        };
+        unsafe {
+            std::ptr::write_volatile(self.view, snapshot);
+        }
+    }
+}
+
+impl Drop for OverlayLivePublisher {
+    fn drop(&mut self) {
+        self.publish(0.0, 0.0, "");
+        unsafe {
+            if let Ok(k32) = libloading::Library::new("kernel32.dll") {
+                if let Ok(unmap) =
+                    k32.get::<unsafe extern "system" fn(*const c_void) -> i32>(b"UnmapViewOfFile\0")
+                {
+                    let _ = unmap(self.view.cast());
+                }
+                if let Ok(close) =
+                    k32.get::<unsafe extern "system" fn(*mut c_void) -> i32>(b"CloseHandle\0")
+                {
+                    let _ = close(self.mapping);
+                }
+            }
+        }
+    }
+}
+
+/// Reads the live FPS and tracked executable name published by the running overlay process.
+/// Returns `None` if the overlay is not running or no fresh frame data is available.
+pub fn read_overlay_live_fps() -> Option<(f32, String)> {
+    const FILE_MAP_READ: u32 = 0x0004;
+    let name: Vec<u16> = OVERLAY_SHM_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let k32 = libloading::Library::new("kernel32.dll").ok()?;
+        let open_map = k32
+            .get::<unsafe extern "system" fn(u32, i32, *const u16) -> *mut c_void>(
+                b"OpenFileMappingW\0",
+            )
+            .ok()?;
+        let map_view = k32
+            .get::<unsafe extern "system" fn(*mut c_void, u32, u32, u32, usize) -> *mut c_void>(
+                b"MapViewOfFile\0",
+            )
+            .ok()?;
+        let unmap = k32
+            .get::<unsafe extern "system" fn(*const c_void) -> i32>(b"UnmapViewOfFile\0")
+            .ok()?;
+        let close = k32
+            .get::<unsafe extern "system" fn(*mut c_void) -> i32>(b"CloseHandle\0")
+            .ok()?;
+
+        let mapping = open_map(FILE_MAP_READ, 0, name.as_ptr());
+        if mapping.is_null() {
+            return None;
+        }
+        let sz = std::mem::size_of::<OverlayLiveShared>();
+        let view = map_view(mapping, FILE_MAP_READ, 0, 0, sz) as *const OverlayLiveShared;
+        if view.is_null() {
+            let _ = close(mapping);
+            return None;
+        }
+        let snap = std::ptr::read_volatile(view);
+        let _ = unmap(view.cast());
+        let _ = close(mapping);
+
+        if snap.magic != OVERLAY_SHM_MAGIC || snap.displayed_fps < 1.0 {
+            return None;
+        }
+        let age = epoch_ms().saturating_sub(snap.timestamp_ms);
+        if age > 2500 {
+            return None;
+        }
+        let len = (snap.exe_len as usize).min(snap.exe_name.len());
+        let exe = String::from_utf8_lossy(&snap.exe_name[..len]).into_owned();
+        Some((snap.displayed_fps, exe))
+    }
+}
+
+/// Holds a Windows named mutex for the lifetime of the overlay so only one overlay can exist
+/// across all `nvctl.exe` processes. Automatically released by Windows on exit or crash.
+pub struct OverlaySingletonGuard {
+    handle: HANDLE,
+}
+
+unsafe impl Send for OverlaySingletonGuard {}
+unsafe impl Sync for OverlaySingletonGuard {}
+
+impl OverlaySingletonGuard {
+    pub fn try_acquire() -> Option<Self> {
+        let name: Vec<u16> = OVERLAY_MUTEX_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let handle = CreateMutexW(None, false, PCWSTR(name.as_ptr())).ok()?;
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(handle);
+                return None;
+            }
+            Some(Self { handle })
+        }
+    }
+
+    /// Non-owning check for whether an overlay process is currently running.
+    pub fn is_running() -> bool {
+        Self::try_acquire().is_none()
+    }
+}
+
+impl Drop for OverlaySingletonGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+struct OverlayView {
+    data: OverlayData,
+    _tracer: Option<Arc<PresentTracer>>,
+    _singleton: OverlaySingletonGuard,
+}
+
+impl OverlayView {
+    fn new(
+        gpu: Arc<Mutex<GpuController>>,
+        handle: OverlayHandle,
+        singleton: OverlaySingletonGuard,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // Make this window click-through, topmost, non-activating, and hidden from Alt-Tab
+        if let Ok(wh) = window.window_handle() {
+            if let RawWindowHandle::Win32(win32) = wh.as_raw() {
+                let raw = win32.hwnd.get();
+                handle.hwnd.store(raw, Ordering::SeqCst);
+                let hwnd = HWND(raw as *mut _);
+                unsafe {
+                    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                    let new_ex = ex
+                        | (WS_EX_TOPMOST.0 as isize)
+                        | (WS_EX_TRANSPARENT.0 as isize)
+                        | (WS_EX_NOACTIVATE.0 as isize)
+                        | (WS_EX_TOOLWINDOW.0 as isize);
+                    let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+        handle.visible.store(true, Ordering::SeqCst);
+
+        // Start zero-injection ETW PresentMon frame tracer (requires Admin)
+        let (tracer, etw_err) = match PresentTracer::start() {
+            Ok(t) => (Some(Arc::new(t)), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+
+        // Start the system tray icon + global Ctrl+Shift+O hotkey; when Exit Overlay is clicked,
+        // stop ETW cleanly and exit this standalone overlay process.
+        let tracer_for_exit = tracer.clone();
+        tray::start_overlay_tray(handle.clone(), move || {
+            if let Some(tr) = &tracer_for_exit {
+                tr.stop();
+            }
+            std::process::exit(0);
+        });
+
+        let tracer_bg = tracer.clone();
+        let handle_bg = handle.clone();
+        let etw_err_bg = etw_err.clone();
+        let my_pid = std::process::id();
+        let publisher = Arc::new(OverlayLivePublisher::create());
+
+        cx.spawn(async move |this, cx| {
+            let cpu_mon = Arc::new(Mutex::new(CpuMonitor::new()));
+            let last_fg = Arc::new(Mutex::new(ForegroundProcess::default()));
+            let last_seen_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let mut ticks: u32 = 0;
+
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+
+                // Pause polling while hidden via hotkey
+                if !handle_bg.is_visible() {
+                    continue;
+                }
+                ticks = ticks.wrapping_add(1);
+                let periodic_reassert = ticks % 8 == 0; // every ~2 seconds
+
+                let gpu_c = gpu.clone();
+                let tracer_c = tracer_bg.clone();
+                let cpu_c = cpu_mon.clone();
+                let fg_c = last_fg.clone();
+                let seen_pid_c = last_seen_pid.clone();
+                let err_c = etw_err_bg.clone();
+                let handle_c = handle_bg.clone();
+                let pub_c = publisher.clone();
+
+                let next = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut d = OverlayData {
+                            etw_status: err_c,
+                            ..Default::default()
+                        };
+
+                        if let Ok(g) = gpu_c.lock() {
+                            if let Ok(live) = g.poll_live() {
+                                d.temp_c = live.telemetry.temp_c;
+                                d.gpu_util_pct = live.telemetry.gpu_util_pct;
+                                d.core_mhz = live.telemetry.core_clock_mhz;
+                                d.mem_mhz = live.telemetry.mem_clock_mhz;
+                                d.vram_used_mb = live.telemetry.vram_used_mb;
+                                d.vram_total_mb = live.telemetry.vram_total_mb;
+                                d.power_w = live.telemetry.power_draw_w;
+                                if let Some(f) = live.fans.first() {
+                                    d.fan_pct = f.speed_pct;
+                                    d.fan_rpm = f.rpm;
+                                }
+                            }
+                        }
+
+                        if let Ok(mut cpu) = cpu_c.lock() {
+                            d.cpu_pct = cpu.sample_pct();
+                        }
+
+                        let mut fg_changed = false;
+                        if let Some(pid) = query_foreground_pid() {
+                            if pid != my_pid {
+                                let prev_seen = seen_pid_c.swap(pid, Ordering::Relaxed);
+                                if prev_seen != pid {
+                                    fg_changed = true;
+                                    let info = inspect_process(pid);
+                                    if !is_excluded_process(&info.exe_name) {
+                                        if let Ok(mut prev) = fg_c.lock() {
+                                            *prev = info;
+                                        }
+                                        if let Some(tr) = &tracer_c {
+                                            tr.set_target_pid(pid);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if periodic_reassert || fg_changed {
+                            handle_c.reassert_topmost();
+                        }
+
+                        if let Ok(prev) = fg_c.lock() {
+                            d.fg = prev.clone();
+                        }
+                        if let Some(tr) = &tracer_c {
+                            d.frames = tr.snapshot();
+                        }
+                        if let Some(p) = pub_c.as_ref() {
+                            p.publish(d.frames.displayed_fps, d.frames.real_fps, &d.fg.exe_name);
+                        }
+
+                        d
+                    })
+                    .await;
+
+                let updated = this.update(cx, |view, cx| {
+                    view.data = next;
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        Self {
+            data: OverlayData {
+                etw_status: etw_err,
+                ..Default::default()
+            },
+            _tracer: tracer,
+            _singleton: singleton,
+        }
+    }
+}
+
+impl Render for OverlayView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let d = &self.data;
+
+        let api_label = if !d.fg.detected_api.is_empty() {
+            d.fg.detected_api
+        } else if !d.frames.api_hint.is_empty() {
+            d.frames.api_hint
+        } else {
+            "IDLE"
+        };
+
+        let exe_label = if d.fg.exe_name.is_empty() {
+            String::new()
+        } else if d.fg.exe_name.len() > 20 {
+            format!("{}…", &d.fg.exe_name[..19])
+        } else {
+            d.fg.exe_name.clone()
+        };
+
+        let fps_str = if d.frames.displayed_fps >= 1.0 {
+            format!("{:.0}", d.frames.displayed_fps)
+        } else {
+            "--".to_string()
+        };
+        let fg_badge = if d.frames.framegen_active && d.frames.real_fps >= 1.0 {
+            let mult = d.frames.displayed_fps / d.frames.real_fps;
+            Some(format!("FG {mult:.1}×"))
+        } else {
+            None
+        };
+        let real_fps_str = if d.frames.framegen_active && d.frames.real_fps >= 1.0 {
+            Some(format!("Real {:.0}", d.frames.real_fps))
+        } else {
+            None
+        };
+        let ms_str = if d.frames.avg_ms > 0.01 {
+            format!("{:.1} ms", d.frames.avg_ms)
+        } else {
+            "-- ms".to_string()
+        };
+        let low1_val = if d.frames.low_1pct_fps >= 1.0 {
+            format!("{:.0}", d.frames.low_1pct_fps)
+        } else {
+            "--".to_string()
+        };
+
+        let frametimes = d.frames.frametimes_ms.clone();
+
+        // Live frametime graph canvas
+        let ft_graph = canvas(
+            |bounds, _, _| bounds,
+            move |bounds, _, window, _| {
+                let ox: f32 = bounds.origin.x.into();
+                let oy: f32 = bounds.origin.y.into();
+                let w: f32 = bounds.size.width.into();
+                let h: f32 = bounds.size.height.into();
+                if w <= 1.0 || h <= 1.0 {
+                    return;
+                }
+
+                // Dynamic max scale: at least 33.3ms (30fps), expands if spikes exceed it
+                let max_ft = frametimes
+                    .iter()
+                    .copied()
+                    .fold(33.3f32, f32::max)
+                    .min(100.0);
+
+                // Reference lines at 8.3ms (120fps) and 16.7ms (60fps)
+                for ref_ms in [8.33f32, 16.67f32] {
+                    if ref_ms < max_ft {
+                        let y = oy + (1.0 - (ref_ms / max_ft)) * h;
+                        let mut p = PathBuilder::stroke(px(1.0));
+                        p.move_to(point(px(ox), px(y)));
+                        p.line_to(point(px(ox + w), px(y)));
+                        if let Ok(path) = p.build() {
+                            window.paint_path(path, rgba(0xffffff1c));
+                        }
+                    }
+                }
+
+                if frametimes.len() >= 2 {
+                    let n = frametimes.len();
+                    let dx = w / (n.max(2) - 1) as f32;
+                    let mut pb = PathBuilder::stroke(px(1.8));
+                    for (i, &ft) in frametimes.iter().enumerate() {
+                        let x = ox + i as f32 * dx;
+                        let y = oy + (1.0 - (ft / max_ft).clamp(0.0, 1.0)) * h;
+                        if i == 0 {
+                            pb.move_to(point(px(x), px(y)));
+                        } else {
+                            pb.line_to(point(px(x), px(y)));
+                        }
+                    }
+                    if let Ok(path) = pb.build() {
+                        window.paint_path(path, rgb(HUD_ACCENT));
+                    }
+                }
+            },
+        )
+        .w(px(GRAPH_W))
+        .h(px(GRAPH_H));
+
+        let vram_gb_used = d.vram_used_mb as f32 / 1024.0;
+        let vram_gb_tot = d.vram_total_mb as f32 / 1024.0;
+        let row_font = px(13.5);
+        let label_w = px(40.0);
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .gap(px(6.0))
+            .p(px(12.0))
+            .rounded(px(10.0))
+            .bg(rgba(0x0b0e14d8))
+            .border_1()
+            .border_color(rgba(0x272e3dcc))
+            .text_color(rgb(HUD_TEXT))
+            // 1. Hero row: FPS + optional FG/Real + 1% low
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(26.0))
+                                    .line_height(px(28.0))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(HUD_ACCENT))
+                                    .child(fps_str),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(HUD_MUTED))
+                                    .child(if fg_badge.is_some() { "OUT" } else { "FPS" }),
+                            )
+                            .when_some(fg_badge, |el, badge| {
+                                el.child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgba(0x38bdf833))
+                                        .text_size(px(12.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(HUD_CYAN))
+                                        .child(badge),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(10.0))
+                            .when_some(real_fps_str, |el, r| {
+                                el.child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(HUD_TEXT))
+                                        .child(r),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(HUD_MUTED))
+                                            .child("1%"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(16.0))
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(rgb(HUD_WARN))
+                                            .child(low1_val),
+                                    ),
+                            ),
+                    ),
+            )
+            // 2. Frametime graph with ms (top-right) and API badge (top-left) inside
+            .child(
+                div()
+                    .relative()
+                    .w(px(GRAPH_W))
+                    .h(px(GRAPH_H))
+                    .rounded(px(5.0))
+                    .bg(rgba(0x05070ad8))
+                    .border_1()
+                    .border_color(rgba(0x272e3d99))
+                    .overflow_hidden()
+                    .child(ft_graph)
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(4.0))
+                            .left(px(6.0))
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(3.0))
+                            .bg(rgba(0x0b0e14cc))
+                            .text_size(px(11.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(HUD_MUTED))
+                            .child(if d.etw_status.is_some() {
+                                "ETW needs Admin"
+                            } else {
+                                api_label
+                            }),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(3.0))
+                            .right(px(6.0))
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(3.0))
+                            .bg(rgba(0x0b0e14cc))
+                            .text_size(px(13.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(HUD_CYAN))
+                            .child(ms_str),
+                    ),
+            )
+            // Subtle divider between frame metrics and hardware telemetry
+            .child(div().w_full().h(px(1.0)).bg(rgba(0xffffff1a)))
+            // 3. Hardware telemetry: GPU load + wattage, Fan, GPU memory, CPU load (last)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .text_size(row_font)
+                    // GPU load, temp, clock + wattage
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .w(label_w)
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(HUD_MUTED))
+                                            .child("GPU"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(rgb(HUD_TEXT))
+                                            .child(format!("{}%", d.gpu_util_pct)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(HUD_MUTED))
+                                            .child(format!("{}°C · {} MHz", d.temp_c, d.core_mhz)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(HUD_CYAN))
+                                    .child(format!("{:.0} W", d.power_w)),
+                            ),
+                    )
+                    // Fan speed + RPM
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .w(label_w)
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(HUD_MUTED))
+                                            .child("FAN"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(HUD_TEXT))
+                                            .child(format!("{}%", d.fan_pct)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(HUD_MUTED))
+                                    .child(format!("{} RPM", d.fan_rpm)),
+                            ),
+                    )
+                    // GPU memory (VRAM) + clock
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .w(label_w)
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(HUD_MUTED))
+                                            .child("MEM"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(HUD_TEXT))
+                                            .child(format!("{:.1} / {:.0} GB", vram_gb_used, vram_gb_tot)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(HUD_MUTED))
+                                    .child(format!("{} MHz", d.mem_mhz)),
+                            ),
+                    )
+                    // CPU load (last) + active exe name on right
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .w(label_w)
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(HUD_MUTED))
+                                            .child("CPU"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(HUD_TEXT))
+                                            .child(format!("{:.0}%", d.cpu_pct)),
+                                    ),
+                            )
+                            .when(!exe_label.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(rgb(HUD_MUTED))
+                                        .child(exe_label),
+                                )
+                            }),
+                    ),
+            )
+    }
+}
+
+/// Opens the overlay window if no other `nvctl` process already owns the overlay singleton.
+/// Returns `true` if opened, or `false` if another overlay instance is already running.
+pub fn open_overlay_window(
+    gpu: Arc<Mutex<GpuController>>,
+    handle: OverlayHandle,
+    cx: &mut App,
+) -> bool {
+    let Some(singleton) = OverlaySingletonGuard::try_acquire() else {
+        return false;
+    };
+    handle.visible.store(true, Ordering::SeqCst);
+    let bounds = Bounds::new(
+        point(px(16.0), px(16.0)),
+        size(px(OVERLAY_W), px(OVERLAY_H)),
+    );
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: None,
+            focus: false,
+            show: true,
+            kind: WindowKind::PopUp,
+            is_movable: false,
+            is_resizable: false,
+            window_background: WindowBackgroundAppearance::Transparent,
+            ..Default::default()
+        },
+        move |window, cx| cx.new(|cx| OverlayView::new(gpu, handle, singleton, window, cx)),
+    )
+    .detach();
+    true
+}
+
+/// Spawns the standalone `nvctl overlay` process if one is not already running.
+/// Returns `Ok(true)` if a new overlay process was spawned, or `Ok(false)` if one is already running.
+pub fn spawn_overlay_if_not_running(gpu_index: Option<u32>) -> Result<bool> {
+    if OverlaySingletonGuard::is_running() {
+        return Ok(false);
+    }
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    let exe = std::env::current_exe()?;
+    let mut cmd = Command::new(exe);
+    if let Some(idx) = gpu_index {
+        if idx != 0 {
+            cmd.arg("--gpu").arg(idx.to_string());
+        }
+    }
+    cmd.arg("overlay")
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+        .spawn()?;
+    Ok(true)
+}
+
+pub fn run_standalone_overlay(gpu_index: u32) -> Result<()> {
+    // Fail fast before initializing GPUI if another overlay is already active
+    let Some(singleton) = OverlaySingletonGuard::try_acquire() else {
+        eprintln!("nvctl overlay is already running (press Ctrl+Shift+O to toggle it).");
+        return Ok(());
+    };
+    drop(singleton);
+
+    let gpu = Arc::new(Mutex::new(GpuController::open(gpu_index)?));
+    let handle = OverlayHandle::new();
+
+    gpui_platform::application().run(move |cx: &mut App| {
+        let _ = open_overlay_window(gpu.clone(), handle.clone(), cx);
+    });
+    Ok(())
+}
