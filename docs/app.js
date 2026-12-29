@@ -1,4 +1,28 @@
 (() => {
+  // 0. Mobile Navigation Menu
+  const navToggle = document.getElementById("nav-toggle");
+  const mobileMenu = document.getElementById("mobile-menu");
+
+  function setMobileMenu(open) {
+    if (!navToggle || !mobileMenu) return;
+    mobileMenu.hidden = !open;
+    navToggle.setAttribute("aria-expanded", String(open));
+  }
+
+  if (navToggle && mobileMenu) {
+    navToggle.addEventListener("click", () => {
+      setMobileMenu(mobileMenu.hidden);
+    });
+    mobileMenu.querySelectorAll("a").forEach((link) => {
+      link.addEventListener("click", () => setMobileMenu(false));
+    });
+    window.addEventListener("resize", () => {
+      if (window.innerWidth > 720 && !mobileMenu.hidden) {
+        setMobileMenu(false);
+      }
+    });
+  }
+
   // 1. Interactive Hero Screenshot Hotspots
   const hotspots = {
     all: {
