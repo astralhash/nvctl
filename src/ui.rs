@@ -10,8 +10,8 @@ use anyhow::Result;
 use gpui::{
     App, Bounds, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Render,
-    SharedString, StatefulInteractiveElement, Styled, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
+    ScrollEvent, SharedString, StatefulInteractiveElement, Styled, TitlebarOptions, Window,
+    WindowBounds, WindowOptions, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::ffi::c_void;
@@ -36,6 +36,13 @@ const ACCENT: u32 = 0x76b900;
 const ACCENT_HOVER: u32 = 0x88d100;
 const ACCENT_ACTIVE: u32 = 0x5c9100;
 const ACCENT_FLASH: u32 = 0xd2ff6b;
+const ACCENT_SUBTLE_BG: u32 = 0x162916;
+const ACCENT_SUBTLE_HOVER: u32 = 0x1d361d;
+const ACCENT_TEXT: u32 = 0x9ce22b;
+const SWITCH_OFF_BG: u32 = 0x2b3344;
+const SWITCH_OFF_HOVER: u32 = 0x353f54;
+const SWITCH_THUMB_OFF: u32 = 0x94a3b8;
+const SWITCH_THUMB_ON: u32 = 0x0b0e13;
 const CONFIRM_BG: u32 = 0x1f3d1a;
 const CONFIRM_BORDER: u32 = 0x4ade80;
 const CONFIRM_TEXT: u32 = 0x86efac;
@@ -660,6 +667,31 @@ impl NvCtlView {
                 self.input_buffers[field.idx()] = cur.to_string();
             }
         }
+    }
+
+    fn step_oc_field(&mut self, field: OcField, direction: i32) {
+        if self.is_oc_field_disabled(field) || direction == 0 {
+            return;
+        }
+        self.commit_focused_input();
+        let dir = if direction > 0 { 1 } else { -1 };
+        let cur = self.oc_value(field);
+        let next = match field {
+            OcField::Core => cur + dir * 5,
+            OcField::Mem => cur + dir * 25,
+            OcField::Power => cur + dir,
+            OcField::Voltage => cur + dir * 5,
+            OcField::MaxClock => {
+                if cur == 0 && dir > 0 {
+                    2700
+                } else if cur <= 500 && dir < 0 {
+                    0
+                } else {
+                    (cur + dir * 15).clamp(500, 3500)
+                }
+            }
+        };
+        self.set_oc_value(field, next, true);
     }
 
     fn update_dragged_slider(&mut self, field: OcField, pos: gpui::Point<Pixels>) {
@@ -1434,11 +1466,15 @@ impl NvCtlView {
         on_click: impl Fn(&mut Self, &gpui::ClickEvent, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let bg = if active { ACCENT } else { BG_ELEVATED };
-        let hover_bg = if active { ACCENT_HOVER } else { BG_ELEVATED_HOVER };
-        let active_bg = if active { ACCENT_ACTIVE } else { BG_ELEVATED_ACTIVE };
+        let bg = if active { ACCENT_SUBTLE_BG } else { BG_ELEVATED };
+        let hover_bg = if active {
+            ACCENT_SUBTLE_HOVER
+        } else {
+            BG_ELEVATED_HOVER
+        };
+        let active_bg = if active { ACCENT_SUBTLE_BG } else { BG_ELEVATED_ACTIVE };
         let border = if active { ACCENT } else { BORDER };
-        let fg = if active { 0x0b0e13 } else { TEXT_PRIMARY };
+        let fg = if active { ACCENT_TEXT } else { TEXT_PRIMARY };
         div()
             .id(id)
             .px(px(9.0))
@@ -1455,6 +1491,69 @@ impl NvCtlView {
             .text_color(rgb(fg))
             .on_click(cx.listener(on_click))
             .child(label.into())
+    }
+
+    fn toggle_switch(
+        &self,
+        id: &'static str,
+        label: impl Into<SharedString>,
+        checked: bool,
+        on_click: impl Fn(&mut Self, &gpui::ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let track_bg = if checked { ACCENT } else { SWITCH_OFF_BG };
+        let track_hover = if checked {
+            ACCENT_HOVER
+        } else {
+            SWITCH_OFF_HOVER
+        };
+        let thumb_color = if checked {
+            SWITCH_THUMB_ON
+        } else {
+            SWITCH_THUMB_OFF
+        };
+        let label_color = if checked { TEXT_PRIMARY } else { TEXT_MUTED };
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .gap(px(7.0))
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(rgb(BG_CARD))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .hover(|s| s.bg(rgb(BG_ELEVATED)))
+            .cursor_pointer()
+            .on_click(cx.listener(on_click))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(label_color))
+                    .child(label.into()),
+            )
+            .child(
+                div()
+                    .w(px(30.0))
+                    .h(px(16.0))
+                    .px(px(2.0))
+                    .rounded_full()
+                    .bg(rgb(track_bg))
+                    .hover(move |s| s.bg(rgb(track_hover)))
+                    .flex()
+                    .items_center()
+                    .when(checked, |el| el.justify_end())
+                    .when(!checked, |el| el.justify_start())
+                    .child(
+                        div()
+                            .w(px(12.0))
+                            .h(px(12.0))
+                            .rounded_full()
+                            .bg(rgb(thumb_color)),
+                    ),
+            )
     }
 
     fn step_btn(
@@ -1834,6 +1933,17 @@ impl NvCtlView {
                             cx.notify();
                         }),
                     )
+                    .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _, cx| {
+                        if this.is_oc_field_disabled(field) {
+                            return;
+                        }
+                        let dy: f32 = ev.delta.pixel_delta(px(16.0)).y.into();
+                        if dy.abs() > 0.1 {
+                            cx.stop_propagation();
+                            this.step_oc_field(field, if dy > 0.0 { 1 } else { -1 });
+                            cx.notify();
+                        }
+                    }))
                     .child(slider_canvas),
             )
             // Manual numeric entry field + unit
@@ -1866,6 +1976,17 @@ impl NvCtlView {
                             cx.notify();
                         }),
                     )
+                    .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _, cx| {
+                        if this.is_oc_field_disabled(field) {
+                            return;
+                        }
+                        let dy: f32 = ev.delta.pixel_delta(px(16.0)).y.into();
+                        if dy.abs() > 0.1 {
+                            cx.stop_propagation();
+                            this.step_oc_field(field, if dy > 0.0 { 1 } else { -1 });
+                            cx.notify();
+                        }
+                    }))
                     .child(
                         div()
                             .text_xs()
@@ -2690,6 +2811,7 @@ impl Render for NvCtlView {
             .child(
                 div()
                     .flex()
+                    .items_center()
                     .flex_shrink_0()
                     .gap(px(6.0))
                     .child(self.small_btn(
@@ -2706,106 +2828,170 @@ impl Render for NvCtlView {
                         |this, _, _, cx| this.open_load_preset_panel(cx),
                         cx,
                     ))
-                    .child(self.small_btn(
+                    .child(div().w(px(1.0)).h(px(16.0)).mx(px(2.0)).bg(rgb(BORDER)))
+                    .child(self.toggle_switch(
                         "overlay-toggle",
-                        if self.overlay_running {
-                            "Overlay: On"
-                        } else {
-                            "Overlay: Off"
-                        },
+                        "Overlay",
                         self.overlay_running,
                         |this, _, _, cx| this.toggle_overlay(cx),
                         cx,
                     ))
-                    .child(self.small_btn(
+                    .child(self.toggle_switch(
                         "startup-toggle",
-                        if self.startup_enabled {
-                            "Apply on Startup: On"
-                        } else {
-                            "Apply on Startup: Off"
-                        },
+                        "Startup",
                         self.startup_enabled,
                         |this, _, _, cx| this.toggle_startup(cx),
                         cx,
                     )),
             );
 
-        // --- Named Preset Save/Load Bar (shown when Save or Load is clicked) ---
-        let preset_bar = self.preset_panel.map(|panel| match panel {
-            PresetPanel::Save => {
-                let typed_sanitized = profile::sanitize_preset_name(&self.preset_name_input);
-                let will_overwrite = !typed_sanitized.is_empty()
-                    && self
-                        .saved_presets
-                        .iter()
-                        .any(|p| p.eq_ignore_ascii_case(&typed_sanitized));
-                let save_label = if will_overwrite {
-                    "Overwrite"
-                } else {
-                    "Save Preset"
-                };
-                let input_display = if self.preset_name_input.is_empty() {
-                    "|".to_string()
-                } else {
-                    format!("{}|", self.preset_name_input)
-                };
-                div()
+        // --- Floating Named Preset Save/Load Popover (anchored under Save/Load, zero layout shift) ---
+        let preset_popover = self.preset_panel.map(|panel| {
+            let body = match panel {
+                PresetPanel::Save => {
+                    let typed_sanitized = profile::sanitize_preset_name(&self.preset_name_input);
+                    let will_overwrite = !typed_sanitized.is_empty()
+                        && self
+                            .saved_presets
+                            .iter()
+                            .any(|p| p.eq_ignore_ascii_case(&typed_sanitized));
+                    let save_label = if will_overwrite {
+                        "Overwrite"
+                    } else {
+                        "Save Preset"
+                    };
+                    let input_display = if self.preset_name_input.is_empty() {
+                        "|".to_string()
+                    } else {
+                        format!("{}|", self.preset_name_input)
+                    };
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .child("Save Named Preset"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(TEXT_MUTED))
+                                        .child("Enter to save · Esc to close"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id("preset-name-input")
+                                        .flex_1()
+                                        .h(px(28.0))
+                                        .px(px(8.0))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(BG_WINDOW))
+                                        .border_1()
+                                        .border_color(rgb(ACCENT))
+                                        .flex()
+                                        .items_center()
+                                        .text_xs()
+                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .cursor_text()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.commit_focused_input();
+                                                window.focus(&this.focus_handle, cx);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(input_display),
+                                )
+                                .child(self.primary_btn(
+                                    "preset-save-confirm",
+                                    save_label,
+                                    "✓ Saved",
+                                    |this, _, _, cx| this.confirm_save_named_preset(cx),
+                                    cx,
+                                ))
+                                .child(self.small_btn(
+                                    "preset-save-cancel",
+                                    "Cancel",
+                                    false,
+                                    |this, _, _, cx| {
+                                        this.preset_panel = None;
+                                        cx.notify();
+                                    },
+                                    cx,
+                                )),
+                        )
+                        .when(!self.saved_presets.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(TEXT_MUTED))
+                                            .child("Existing:"),
+                                    )
+                                    .children(self.saved_presets.iter().enumerate().map(|(i, name)| {
+                                        let n = name.clone();
+                                        div()
+                                            .id(("preset-pick-save", i))
+                                            .px(px(8.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .bg(rgb(BG_CARD))
+                                            .border_1()
+                                            .border_color(rgb(BORDER))
+                                            .hover(|s| s.bg(rgb(BG_ELEVATED_HOVER)))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.preset_name_input = n.clone();
+                                                window.focus(&this.focus_handle, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(name.clone())
+                                    })),
+                            )
+                        })
+                }
+                PresetPanel::Load => div()
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded(px(8.0))
-                    .bg(rgb(BG_CARD))
-                    .border_1()
-                    .border_color(rgb(ACCENT))
+                    .gap(px(8.0))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .justify_between()
                             .child(
                                 div()
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(TEXT_PRIMARY))
-                                    .child("Save Preset:"),
-                            )
-                            .child(
-                                div()
-                                    .id("preset-name-input")
-                                    .flex_1()
-                                    .h(px(26.0))
-                                    .px(px(8.0))
-                                    .rounded(px(5.0))
-                                    .bg(rgb(BG_WINDOW))
-                                    .border_1()
-                                    .border_color(rgb(ACCENT))
-                                    .flex()
-                                    .items_center()
-                                    .text_xs()
-                                    .text_color(rgb(TEXT_PRIMARY))
-                                    .cursor_text()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, window, cx| {
-                                            this.commit_focused_input();
-                                            window.focus(&this.focus_handle, cx);
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(input_display),
+                                    .child("Load Preset"),
                             )
                             .child(self.small_btn(
-                                "preset-save-confirm",
-                                save_label,
-                                true,
-                                |this, _, _, cx| this.confirm_save_named_preset(cx),
-                                cx,
-                            ))
-                            .child(self.small_btn(
-                                "preset-save-cancel",
-                                "Cancel",
+                                "preset-load-close",
+                                "Close",
                                 false,
                                 |this, _, _, cx| {
                                     this.preset_panel = None;
@@ -2814,127 +3000,103 @@ impl Render for NvCtlView {
                                 cx,
                             )),
                     )
-                    .when(!self.saved_presets.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .flex_wrap()
-                                .gap(px(6.0))
-                                .child(
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .when(self.saved_presets.is_empty(), |el| {
+                                el.child(
                                     div()
                                         .text_xs()
                                         .text_color(rgb(TEXT_MUTED))
-                                        .child("Existing:"),
+                                        .child("No named presets saved yet — click Save to create one."),
                                 )
-                                .children(self.saved_presets.iter().enumerate().map(|(i, name)| {
-                                    let n = name.clone();
-                                    div()
-                                        .id(("preset-pick-save", i))
-                                        .px(px(8.0))
-                                        .py(px(2.0))
-                                        .rounded(px(5.0))
-                                        .bg(rgb(BG_ELEVATED))
-                                        .border_1()
-                                        .border_color(rgb(BORDER))
-                                        .hover(|s| s.bg(rgb(BG_ELEVATED_HOVER)))
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .text_color(rgb(TEXT_PRIMARY))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.preset_name_input = n.clone();
-                                            window.focus(&this.focus_handle, cx);
-                                            cx.notify();
-                                        }))
-                                        .child(name.clone())
-                                })),
-                        )
-                    })
-            }
-            PresetPanel::Load => div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .px(px(10.0))
-                .py(px(8.0))
-                .rounded(px(8.0))
-                .bg(rgb(BG_CARD))
-                .border_1()
-                .border_color(rgb(ACCENT))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgb(TEXT_PRIMARY))
-                                .child("Load Preset:"),
-                        )
-                        .when(self.saved_presets.is_empty(), |el| {
-                            el.child(
+                            })
+                            .children(self.saved_presets.iter().enumerate().map(|(i, name)| {
+                                let load_name = name.clone();
+                                let del_name = name.clone();
+                                let is_active =
+                                    self.active_preset_name.as_deref() == Some(name.as_str());
                                 div()
-                                    .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child("No named presets saved yet — click Save to create one."),
-                            )
-                        })
-                        .children(self.saved_presets.iter().enumerate().map(|(i, name)| {
-                            let load_name = name.clone();
-                            let del_name = name.clone();
-                            let is_active = self.active_preset_name.as_deref() == Some(name.as_str());
-                            div()
-                                .flex()
-                                .items_center()
-                                .rounded(px(6.0))
-                                .bg(rgb(if is_active { 0x16331b } else { BG_ELEVATED }))
-                                .border_1()
-                                .border_color(rgb(if is_active { ACCENT } else { BORDER }))
-                                .child(
-                                    div()
-                                        .id(("preset-load-item", i))
-                                        .px(px(8.0))
-                                        .py(px(3.0))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(rgb(BG_ELEVATED_HOVER)))
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(rgb(TEXT_PRIMARY))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.load_named_preset(&load_name, cx);
-                                        }))
-                                        .child(name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .id(("preset-del-item", i))
-                                        .px(px(5.0))
-                                        .py(px(3.0))
-                                        .cursor_pointer()
-                                        .hover(|s| s.text_color(rgb(DANGER)))
-                                        .text_xs()
-                                        .text_color(rgb(TEXT_MUTED))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.delete_named_preset(&del_name, cx);
-                                        }))
-                                        .child("×"),
-                                )
-                        })),
-                )
-                .child(self.small_btn(
-                    "preset-load-close",
-                    "Close",
-                    false,
-                    |this, _, _, cx| {
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(6.0))
+                                    .bg(rgb(if is_active {
+                                        ACCENT_SUBTLE_BG
+                                    } else {
+                                        BG_CARD
+                                    }))
+                                    .border_1()
+                                    .border_color(rgb(if is_active { ACCENT } else { BORDER }))
+                                    .child(
+                                        div()
+                                            .id(("preset-load-item", i))
+                                            .px(px(8.0))
+                                            .py(px(4.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(BG_ELEVATED_HOVER)))
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(rgb(if is_active {
+                                                ACCENT_TEXT
+                                            } else {
+                                                TEXT_PRIMARY
+                                            }))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.load_named_preset(&load_name, cx);
+                                            }))
+                                            .child(name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("preset-del-item", i))
+                                            .px(px(6.0))
+                                            .py(px(4.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.text_color(rgb(DANGER)))
+                                            .text_xs()
+                                            .text_color(rgb(TEXT_MUTED))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.delete_named_preset(&del_name, cx);
+                                            }))
+                                            .child("×"),
+                                    )
+                            })),
+                    ),
+            };
+
+            div()
+                .id("preset-popover-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x00000044))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
                         this.preset_panel = None;
                         cx.notify();
-                    },
-                    cx,
-                )),
+                    }),
+                )
+                .child(
+                    div()
+                        .id("preset-popover-card")
+                        .absolute()
+                        .top(px(46.0))
+                        .right(px(12.0))
+                        .w(px(440.0))
+                        .p(px(12.0))
+                        .rounded(px(10.0))
+                        .bg(rgb(BG_ELEVATED))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(body),
+                )
         });
 
         // --- Live Telemetry Row ---
@@ -3725,34 +3887,27 @@ impl Render for NvCtlView {
                                 self.snap.low_latency.label()
                             )),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(4.0))
-                            .child(self.small_btn(
-                                "ll-off",
-                                "Off (App)",
-                                self.low_latency == LowLatencyMode::Off,
-                                |this, _, _, cx| {
-                                    this.low_latency = LowLatencyMode::Off;
-                                    cx.notify();
-                                },
-                                cx,
-                            ))
-                            .child(self.small_btn(
-                                "ll-on",
-                                "On (1 frame)",
-                                self.low_latency != LowLatencyMode::Off,
-                                |this, _, _, cx| {
-                                    this.low_latency = LowLatencyMode::On;
-                                    cx.notify();
-                                },
-                                cx,
-                            )),
-                    ),
+                    .child(self.toggle_switch(
+                        "ll-toggle",
+                        if self.low_latency != LowLatencyMode::Off {
+                            "On (1 frame)"
+                        } else {
+                            "Off (App)"
+                        },
+                        self.low_latency != LowLatencyMode::Off,
+                        |this, _, _, cx| {
+                            this.low_latency = if this.low_latency == LowLatencyMode::Off {
+                                LowLatencyMode::On
+                            } else {
+                                LowLatencyMode::Off
+                            };
+                            cx.notify();
+                        },
+                        cx,
+                    )),
             );
 
-        // --- Main Navigation Tab Bar (full-width 3-column segmented bar) ---
+        // --- Main Navigation Tab Bar (refined elevated segmented bar with subtle green underline) ---
         let main_tab_btn =
             |id: &'static str, label: &'static str, tab: MainTab, cx: &mut Context<Self>| {
                 let active = self.main_tab == tab;
@@ -3764,18 +3919,29 @@ impl Render for NvCtlView {
                     .justify_center()
                     .py(px(6.0))
                     .rounded(px(6.0))
-                    .bg(rgb(if active { ACCENT } else { BG_CARD }))
+                    .bg(rgb(if active { BG_ELEVATED } else { BG_CARD }))
+                    .border_b_2()
+                    .border_color(if active {
+                        rgb(ACCENT)
+                    } else {
+                        rgba(0x00000000)
+                    })
                     .hover(move |s| {
                         s.bg(rgb(if active {
-                            ACCENT_HOVER
+                            BG_ELEVATED
                         } else {
                             BG_ELEVATED_HOVER
                         }))
+                        .text_color(rgb(TEXT_PRIMARY))
                     })
                     .cursor_pointer()
                     .text_xs()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(if active { 0x0b0e13 } else { TEXT_PRIMARY }))
+                    .font_weight(if active {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::MEDIUM
+                    })
+                    .text_color(rgb(if active { TEXT_PRIMARY } else { TEXT_MUTED }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.commit_focused_input();
                         this.main_tab = tab;
@@ -3837,6 +4003,7 @@ impl Render for NvCtlView {
 
         div()
             .id("nvctl-root")
+            .relative()
             .track_focus(&self.focus_handle)
             .flex()
             .flex_col()
@@ -3882,7 +4049,6 @@ impl Render for NvCtlView {
                 }),
             )
             .child(header)
-            .when_some(preset_bar, |el, bar| el.child(bar))
             .child(telemetry_row)
             .child(main_tabs)
             .child(
@@ -3894,6 +4060,7 @@ impl Render for NvCtlView {
                     .child(active_tab_content),
             )
             .child(footer)
+            .when_some(preset_popover, |el, popover| el.child(popover))
     }
 }
 
