@@ -138,17 +138,6 @@ img {
   display: block;
 }
 
-.version-pill {
-  font-family: var(--font-mono);
-  font-size: 0.72rem;
-  font-weight: 600;
-  padding: 0.16rem 0.5rem;
-  border-radius: 999px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border);
-  color: var(--text-muted);
-}
-
 .nav-links {
   display: flex;
   align-items: center;
@@ -1206,8 +1195,4 @@ section.section {
   }
 }
 
-@media (max-width: 380px) {
-  .version-pill {
-    display: none;
-  }
-}
+

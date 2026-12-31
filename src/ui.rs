@@ -2,8 +2,11 @@ use crate::autotune::{self, AutoTuneConfig, AutoTuneEvent, AutoTuneSummary, Auto
 use crate::gpu::{GpuController, GpuSnapshot};
 use crate::icon;
 use crate::nvapi::{FanCurvePoint, FanFirmwareLimits, FanMode, LowLatencyMode};
+use crate::nvml::{PerfCapSeverity, interpret_perf_cap};
 use crate::overlay::{self, OverlaySingletonGuard};
-use crate::profile::{self, Profile, SavedFanMode};
+use crate::profile::{
+    self, OVERLAY_SCALE_OPTIONS, OverlayPosition, OverlaySettings, Profile, SavedFanMode,
+};
 use crate::startup;
 use crate::tray;
 use anyhow::Result;
@@ -63,6 +66,7 @@ enum MainTab {
     Performance,
     Fans,
     Framerate,
+    Overlay,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -171,6 +175,7 @@ struct NvCtlView {
     overlay_running: bool,
     overlay_fps: f32,
     overlay_exe: String,
+    overlay_settings: OverlaySettings,
 
     // Session-only stock efficiency baseline (FPS/W, exe_name) — cleared on game change
     stock_efficiency: Option<(f32, String)>,
@@ -539,6 +544,7 @@ impl NvCtlView {
             overlay_running: OverlaySingletonGuard::is_running(),
             overlay_fps: 0.0,
             overlay_exe: String::new(),
+            overlay_settings: profile::load_overlay_settings(),
             stock_efficiency: None,
             stock_capture_settle_ticks: None,
             preset_panel: None,
@@ -1326,6 +1332,25 @@ impl NvCtlView {
                 }
                 Err(e) => self.set_err(format!("Failed to start overlay: {e}"), cx),
             }
+        }
+    }
+
+    fn update_overlay_settings(&mut self, next: OverlaySettings, cx: &mut Context<Self>) {
+        self.overlay_settings = next;
+        match profile::save_overlay_settings(&next) {
+            Ok(_) => {
+                let reloaded = tray::request_running_overlay_reload();
+                let live_note = if reloaded { " · updated live" } else { "" };
+                self.set_ok(
+                    format!(
+                        "Overlay saved: {} · {}%{live_note}",
+                        next.position.label(),
+                        next.scale_pct
+                    ),
+                    cx,
+                );
+            }
+            Err(e) => self.set_err(format!("Failed to save overlay settings: {e}"), cx),
         }
     }
 
@@ -3238,6 +3263,57 @@ impl Render for NvCtlView {
                     .child(eff_val),
             );
 
+        let perf_cap = interpret_perf_cap(
+            t.perf_cap_reasons,
+            t.gpu_util_pct,
+            t.core_clock_mhz,
+            self.active_max_core_clock_mhz,
+            t.power_draw_w,
+            t.power_limit.current_w,
+            t.power_limit.max_w,
+        );
+        let (pc_fg, pc_bg, pc_border) = match perf_cap.severity {
+            PerfCapSeverity::Danger => (DANGER_TEXT, DANGER_BG, DANGER),
+            PerfCapSeverity::Warn => (WARN, 0x33240d, WARN),
+            PerfCapSeverity::Info => (0x38bdf8, 0x102a3a, 0x38bdf8),
+            PerfCapSeverity::Good => (ACCENT_TEXT, ACCENT_SUBTLE_BG, ACCENT),
+            PerfCapSeverity::Neutral => (TEXT_MUTED, BG_ELEVATED, BORDER),
+        };
+
+        let perfcap_hint_box = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(6.0))
+            .bg(rgb(BG_WINDOW))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(pc_bg))
+                    .border_1()
+                    .border_color(rgb(pc_border))
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(pc_fg))
+                    .child(perf_cap.short_label),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .line_height(px(16.0))
+                    .text_color(rgb(TEXT_PRIMARY))
+                    .child(format!("{} — {}", perf_cap.title, perf_cap.explanation)),
+            );
+
         let telemetry_row = div()
             .flex()
             .gap(px(8.0))
@@ -3443,6 +3519,7 @@ impl Render for NvCtlView {
                 cx,
             ))
             .child(tuning_hint_box)
+            .child(perfcap_hint_box)
             .child(self.render_vf_curve_grid(cx))
             // FurMark Auto-Tune strip
             .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(rgb(BORDER)))
@@ -3970,6 +4047,252 @@ impl Render for NvCtlView {
                     )),
             );
 
+        // --- Overlay Settings Card ---
+        let current_pos = self.overlay_settings.position;
+        let current_scale = self.overlay_settings.scale_pct;
+
+        let pos_btn = |id: &'static str, pos: OverlayPosition, label: &'static str, cx: &mut Context<Self>| {
+            let selected = current_pos == pos;
+            div()
+                .id(id)
+                .px(px(if pos.is_bar() { 18.0 } else { 12.0 }))
+                .py(px(if pos.is_bar() { 6.0 } else { 8.0 }))
+                .rounded(px(6.0))
+                .bg(rgb(if selected {
+                    ACCENT_SUBTLE_BG
+                } else {
+                    BG_CARD
+                }))
+                .border_1()
+                .border_color(rgb(if selected { ACCENT } else { BORDER }))
+                .hover(move |s| {
+                    s.bg(rgb(if selected {
+                        ACCENT_SUBTLE_HOVER
+                    } else {
+                        BG_ELEVATED_HOVER
+                    }))
+                    .border_color(rgb(ACCENT))
+                })
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(if selected {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::MEDIUM
+                })
+                .text_color(rgb(if selected {
+                    ACCENT_TEXT
+                } else {
+                    TEXT_PRIMARY
+                }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let mut next = this.overlay_settings;
+                    next.position = pos;
+                    this.update_overlay_settings(next, cx);
+                }))
+                .child(label)
+        };
+
+        let scale_row = OVERLAY_SCALE_OPTIONS.into_iter().fold(
+            div().flex().items_center().gap(px(6.0)),
+            |row, pct| {
+                let active = current_scale == pct;
+                let id = match pct {
+                    100 => "overlay-scale-100",
+                    125 => "overlay-scale-125",
+                    150 => "overlay-scale-150",
+                    175 => "overlay-scale-175",
+                    _ => "overlay-scale-200",
+                };
+                row.child(self.small_btn(
+                    id,
+                    format!("{pct}%"),
+                    active,
+                    move |this, _, _, cx| {
+                        let mut next = this.overlay_settings;
+                        next.scale_pct = pct;
+                        this.update_overlay_settings(next, cx);
+                    },
+                    cx,
+                ))
+            },
+        );
+
+        let overlay_card = div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .p(px(16.0))
+            .rounded(px(10.0))
+            .bg(rgb(BG_CARD))
+            .border_1()
+            .border_color(rgb(BORDER))
+            // Status header (no duplicate enable toggle)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .child("Performance Overlay (ETW)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(rgb(if self.overlay_running {
+                                                ACCENT_SUBTLE_BG
+                                            } else {
+                                                BG_ELEVATED
+                                            }))
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(if self.overlay_running {
+                                                ACCENT_TEXT
+                                            } else {
+                                                TEXT_MUTED
+                                            }))
+                                            .child(if self.overlay_running {
+                                                "Running"
+                                            } else {
+                                                "Stopped"
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child("Anti-cheat-safe DxgKrnl ETW HUD · Use the top-right Overlay switch or Ctrl+Shift+O to toggle."),
+                            ),
+                    ),
+            )
+            // Screen Position preview (4 corners + Top Bar + Bottom Bar)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .child("Screen Position"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child("Corners show the full card · Top / Bottom show a 1-line bar"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .h(px(210.0))
+                            .p(px(14.0))
+                            .rounded(px(10.0))
+                            .bg(rgb(BG_WINDOW))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .flex()
+                            .flex_col()
+                            .justify_between()
+                            // Top row: Top-Left, Top Bar, Top-Right
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(pos_btn("overlay-pos-tl", OverlayPosition::TopLeft, "Top-Left", cx))
+                                    .child(pos_btn(
+                                        "overlay-pos-topbar",
+                                        OverlayPosition::TopBar,
+                                        "Top Bar (1-Line)",
+                                        cx,
+                                    ))
+                                    .child(pos_btn("overlay-pos-tr", OverlayPosition::TopRight, "Top-Right", cx)),
+                            )
+                            // Center label
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .text_color(rgb(0x475569))
+                                    .child(format!(
+                                        "Primary Display Preview · {} ({}%)",
+                                        current_pos.label(),
+                                        current_scale
+                                    )),
+                            )
+                            // Bottom row: Bottom-Left, Bottom Bar, Bottom-Right
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(pos_btn("overlay-pos-bl", OverlayPosition::BottomLeft, "Bottom-Left", cx))
+                                    .child(pos_btn(
+                                        "overlay-pos-bottombar",
+                                        OverlayPosition::BottomBar,
+                                        "Bottom Bar (1-Line)",
+                                        cx,
+                                    ))
+                                    .child(pos_btn("overlay-pos-br", OverlayPosition::BottomRight, "Bottom-Right", cx)),
+                            ),
+                    ),
+            )
+            // Size selector
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .child("Overlay Size"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child("Scales both card and bar layouts immediately"),
+                            ),
+                    )
+                    .child(scale_row),
+            );
+
         // --- Main Navigation Tab Bar (refined elevated segmented bar with subtle green underline) ---
         let main_tab_btn =
             |id: &'static str, label: &'static str, tab: MainTab, cx: &mut Context<Self>| {
@@ -4040,12 +4363,19 @@ impl Render for NvCtlView {
                 "Framerate Limiter",
                 MainTab::Framerate,
                 cx,
+            ))
+            .child(main_tab_btn(
+                "main-tab-overlay",
+                "Overlay",
+                MainTab::Overlay,
+                cx,
             ));
 
         let active_tab_content = match self.main_tab {
             MainTab::Performance => oc_card,
             MainTab::Fans => fan_card,
             MainTab::Framerate => fps_card,
+            MainTab::Overlay => overlay_card,
         };
 
         // --- Footer Status Bar (always pinned at bottom) ---

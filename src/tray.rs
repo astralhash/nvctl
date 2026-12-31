@@ -25,6 +25,7 @@ use windows::core::PCWSTR;
 const TRAY_CLASS_NAME: &str = "nvctl-overlay-tray";
 const WM_TRAY_ICON: u32 = WM_APP + 1;
 const WM_REMOTE_EXIT: u32 = WM_APP + 2;
+const WM_REMOTE_RELOAD_CONFIG: u32 = WM_APP + 3;
 
 const HOTKEY_ID: i32 = 1;
 const TRAY_ICON_ID: u32 = 1;
@@ -52,6 +53,23 @@ pub fn request_running_overlay_exit() -> bool {
         if let Ok(hwnd) = FindWindowW(PCWSTR(class_wide.as_ptr()), PCWSTR::null()) {
             if !hwnd.0.is_null() {
                 let _ = PostMessageW(Some(hwnd), WM_REMOTE_EXIT, WPARAM(0), LPARAM(0));
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Notifies a running `nvctl overlay` process to reload `overlay_settings.json` live.
+pub fn request_running_overlay_reload() -> bool {
+    let class_wide: Vec<u16> = TRAY_CLASS_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(PCWSTR(class_wide.as_ptr()), PCWSTR::null()) {
+            if !hwnd.0.is_null() {
+                let _ = PostMessageW(Some(hwnd), WM_REMOTE_RELOAD_CONFIG, WPARAM(0), LPARAM(0));
                 return true;
             }
         }
@@ -191,6 +209,12 @@ unsafe extern "system" fn tray_wnd_proc(
         WM_REMOTE_EXIT => {
             unsafe {
                 let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_REMOTE_RELOAD_CONFIG => {
+            if let Some(ctx) = TRAY_CTX.get() {
+                ctx.overlay.reload_settings();
             }
             LRESULT(0)
         }

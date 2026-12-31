@@ -276,6 +276,19 @@ pub fn run_cli(gpu_index: u32, cmd: Command) -> Result<()> {
                 "  Voltage:    {} mV (Core Voltage Boost: {}%)",
                 s.core_voltage_mv, s.voltage_boost_pct
             );
+            let perf_cap = crate::nvml::interpret_perf_cap(
+                t.perf_cap_reasons,
+                t.gpu_util_pct,
+                t.core_clock_mhz,
+                0,
+                t.power_draw_w,
+                t.power_limit.current_w,
+                t.power_limit.max_w,
+            );
+            println!(
+                "  PerfCap:    {} ({})",
+                perf_cap.short_label, perf_cap.title
+            );
             for f in &s.fans {
                 println!(
                     "  Fan #{}:     {}% ({} RPM, range {}..{} RPM) [{:?}]",

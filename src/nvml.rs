@@ -13,6 +13,196 @@ const NVML_CLOCK_GRAPHICS: c_uint = 0;
 const NVML_CLOCK_MEM: c_uint = 2;
 const NVML_PSTATE_0: c_uint = 0;
 
+// NVML clocks event / throttle reason bitmask flags
+pub const NVML_CLOCKS_EVENT_REASON_GPU_IDLE: u64 = 0x0000_0000_0000_0001;
+pub const NVML_CLOCKS_EVENT_REASON_APPLICATIONS_CLOCKS_SETTING: u64 = 0x0000_0000_0000_0002;
+pub const NVML_CLOCKS_EVENT_REASON_SW_POWER_CAP: u64 = 0x0000_0000_0000_0004;
+pub const NVML_CLOCKS_EVENT_REASON_HW_SLOWDOWN: u64 = 0x0000_0000_0000_0008;
+pub const NVML_CLOCKS_EVENT_REASON_SYNC_BOOST: u64 = 0x0000_0000_0000_0010;
+pub const NVML_CLOCKS_EVENT_REASON_SW_THERMAL_SLOWDOWN: u64 = 0x0000_0000_0000_0020;
+pub const NVML_CLOCKS_EVENT_REASON_HW_THERMAL_SLOWDOWN: u64 = 0x0000_0000_0000_0040;
+pub const NVML_CLOCKS_EVENT_REASON_HW_POWER_BRAKE_SLOWDOWN: u64 = 0x0000_0000_0000_0080;
+pub const NVML_CLOCKS_EVENT_REASON_BOARD_LIMIT: u64 = 0x0000_0000_0000_0200;
+pub const NVML_CLOCKS_EVENT_REASON_RELIABILITY: u64 = 0x0000_0000_0000_0400;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PerfCapSeverity {
+    Neutral,
+    Good,
+    Info,
+    Warn,
+    Danger,
+}
+
+#[derive(Debug, Clone)]
+pub struct PerfCapInfo {
+    pub short_label: &'static str,
+    pub title: &'static str,
+    pub explanation: String,
+    pub severity: PerfCapSeverity,
+}
+
+/// Interprets NVML's clock event / throttle reason bitmask together with live wattage vs
+/// power limit into a clear, user-friendly status and tuning explanation.
+pub fn interpret_perf_cap(
+    reasons: u64,
+    gpu_util_pct: u32,
+    core_clock_mhz: u32,
+    max_core_clock_mhz: u32,
+    power_draw_w: f32,
+    power_limit_w: u32,
+    power_limit_max_w: u32,
+) -> PerfCapInfo {
+    let hw_power_brake = (reasons & NVML_CLOCKS_EVENT_REASON_HW_POWER_BRAKE_SLOWDOWN) != 0;
+    let hw_thermal = (reasons & NVML_CLOCKS_EVENT_REASON_HW_THERMAL_SLOWDOWN) != 0;
+    let sw_thermal = (reasons & NVML_CLOCKS_EVENT_REASON_SW_THERMAL_SLOWDOWN) != 0;
+    let sw_power = (reasons & NVML_CLOCKS_EVENT_REASON_SW_POWER_CAP) != 0;
+    let board_limit = (reasons & NVML_CLOCKS_EVENT_REASON_BOARD_LIMIT) != 0;
+    let reliability = (reasons & NVML_CLOCKS_EVENT_REASON_RELIABILITY) != 0;
+    let app_clocks = (reasons & NVML_CLOCKS_EVENT_REASON_APPLICATIONS_CLOCKS_SETTING) != 0;
+    let sync_boost = (reasons & NVML_CLOCKS_EVENT_REASON_SYNC_BOOST) != 0;
+    let gpu_idle = (reasons & NVML_CLOCKS_EVENT_REASON_GPU_IDLE) != 0;
+    let hw_slowdown = (reasons & NVML_CLOCKS_EVENT_REASON_HW_SLOWDOWN) != 0;
+
+    // On modern RTX / Blackwell drivers, NVML's SW_POWER_CAP bit often only pulses during the
+    // initial clamp and then clears once the GPU settles right at the Watt ceiling (e.g. 149.9 / 150 W).
+    // Treat sustained draw >= 96% of the configured power limit under load as Power Limited.
+    let at_power_limit = power_limit_w > 0
+        && gpu_util_pct >= 50
+        && power_draw_w >= (power_limit_w as f32) * 0.96;
+    let power_limited = sw_power || at_power_limit;
+
+    // Also recognize when our own Max Clock Cap is actively ceiling the GPU under load
+    let near_clock_cap = max_core_clock_mhz > 0
+        && gpu_util_pct >= 50
+        && core_clock_mhz.saturating_add(30) >= max_core_clock_mhz;
+    let clock_cap_active = app_clocks || near_clock_cap;
+
+    let mut secondary: Vec<&'static str> = Vec::new();
+    let (short_label, title, base_explanation, severity) = if hw_power_brake {
+        if hw_thermal || sw_thermal {
+            secondary.push("Thermal");
+        }
+        if power_limited {
+            secondary.push("Power Limit");
+        }
+        (
+            "PWR-BRK",
+            "Hardware Power Brake",
+            "External power-brake protection is throttling the GPU (PSU droop or power delivery alert). Check GPU power cables and PSU capacity.".to_string(),
+            PerfCapSeverity::Danger,
+        )
+    } else if hw_thermal {
+        if power_limited {
+            secondary.push("Power Limit");
+        }
+        (
+            "THRM!",
+            "Hardware Thermal Slowdown",
+            "GPU hit its critical hardware temperature limit and is aggressively reducing clocks. Raise fan speeds, improve airflow, or reduce power/voltage.".to_string(),
+            PerfCapSeverity::Danger,
+        )
+    } else if sw_thermal {
+        if power_limited {
+            secondary.push("Power Limit");
+        }
+        if clock_cap_active {
+            secondary.push("Max Clock Cap");
+        }
+        (
+            "THRM",
+            "Thermal Limit",
+            "Boost is limited by GPU temperature. Use a more aggressive firmware fan curve, improve airflow, or undervolt to lower temperatures.".to_string(),
+            PerfCapSeverity::Danger,
+        )
+    } else if power_limited {
+        if board_limit {
+            secondary.push("Board Limit");
+        }
+        if clock_cap_active {
+            secondary.push("Max Clock Cap");
+        }
+        let at_max_pl = power_limit_max_w > 0 && power_limit_w >= power_limit_max_w;
+        let advice = if at_max_pl {
+            "Power Limit is already at its hardware maximum — undervolt (+Core Offset + Max Clock Cap) to hold higher clocks within the same watt budget."
+        } else {
+            "Raise Power Limit for more boost headroom, or undervolt (+Core Offset + Max Clock Cap) to hold higher clocks within the same watt budget."
+        };
+        let detail = if power_limit_w > 0 {
+            let pct = ((power_draw_w / power_limit_w as f32) * 100.0).round() as u32;
+            format!(
+                "GPU is capped by its Power Limit ({:.0} / {} W · {}%). {advice}",
+                power_draw_w, power_limit_w, pct
+            )
+        } else {
+            format!("GPU is hitting its configured Power Limit (W). {advice}")
+        };
+        ("PWR", "Power Limit", detail, PerfCapSeverity::Warn)
+    } else if board_limit {
+        (
+            "PWR-BRD",
+            "Board Power / Current Limit",
+            "GPU hit its VRM/board power or current limit. Lowering voltage (undervolting) reduces current draw and can regain boost clocks.".to_string(),
+            PerfCapSeverity::Warn,
+        )
+    } else if hw_slowdown {
+        (
+            "HW-LIM",
+            "Hardware Slowdown",
+            "A hardware protection limit is reducing GPU clocks (power, thermal, or voltage protection).".to_string(),
+            PerfCapSeverity::Danger,
+        )
+    } else if clock_cap_active {
+        (
+            "CLK CAP",
+            "Max Clock Cap",
+            "Boost is cleanly bounded by your Max Clock Cap ceiling with power and thermal headroom to spare — the ideal steady state for a flat-top undervolt.".to_string(),
+            PerfCapSeverity::Info,
+        )
+    } else if sync_boost {
+        (
+            "SYNC",
+            "Sync Boost",
+            "Clocks are synchronized with another GPU via Sync Boost.".to_string(),
+            PerfCapSeverity::Neutral,
+        )
+    } else if gpu_idle || gpu_util_pct < 20 {
+        (
+            "IDLE",
+            "Idle / Low Load",
+            "GPU is idle or under light desktop load. Clocks scale down automatically to save power until a 3D workload starts.".to_string(),
+            PerfCapSeverity::Neutral,
+        )
+    } else if reliability || gpu_util_pct >= 75 {
+        (
+            "V-CEIL",
+            "Voltage Ceiling (Healthy)",
+            "GPU has power and thermal headroom and is riding its normal V/F reliability voltage ceiling. Raising Power Limit won't boost further — use +Core Offset to push clocks higher.".to_string(),
+            PerfCapSeverity::Good,
+        )
+    } else {
+        (
+            "UTIL",
+            "Utilization Limited",
+            "GPU is not fully saturated (likely CPU-bound, FPS-capped, or a light scene). No power or thermal throttle is active.".to_string(),
+            PerfCapSeverity::Neutral,
+        )
+    };
+
+    let explanation = if secondary.is_empty() {
+        base_explanation
+    } else {
+        format!("{base_explanation} Also active: {}.", secondary.join(", "))
+    };
+
+    PerfCapInfo {
+        short_label,
+        title,
+        explanation,
+        severity,
+    }
+}
+
 #[repr(C)]
 #[derive(Default, Debug, Clone, Copy)]
 struct NvmlUtilization {
@@ -80,6 +270,7 @@ pub struct GpuTelemetry {
     pub power_limit: PowerLimitInfo,
     pub core_offset: ClockOffsetInfo,
     pub mem_offset: ClockOffsetInfo,
+    pub perf_cap_reasons: u64,
 }
 
 pub struct Nvml {
@@ -158,6 +349,7 @@ impl Nvml {
                     min_mhz: -2000,
                     max_mhz: 6000,
                 });
+            let perf_cap_reasons = self.get_clocks_event_reasons().unwrap_or(0);
 
             Ok(GpuTelemetry {
                 name,
@@ -173,6 +365,7 @@ impl Nvml {
                 power_limit,
                 core_offset,
                 mem_offset,
+                perf_cap_reasons,
             })
         }
     }
@@ -323,6 +516,28 @@ impl Nvml {
         })
     }
 
+    unsafe fn get_clocks_event_reasons(&self) -> Result<u64> {
+        let mut reasons: u64 = 0;
+        if let Ok(f) = unsafe {
+            self.lib
+                .get::<unsafe extern "C" fn(*mut c_void, *mut u64) -> c_int>(
+                    b"nvmlDeviceGetCurrentClocksEventReasons\0",
+                )
+        } {
+            if unsafe { f(self.device, &mut reasons) } == NVML_SUCCESS {
+                return Ok(reasons);
+            }
+        }
+        let f: Symbol<unsafe extern "C" fn(*mut c_void, *mut u64) -> c_int> = unsafe {
+            self.lib
+                .get(b"nvmlDeviceGetCurrentClocksThrottleReasons\0")?
+        };
+        check_nvml("nvmlDeviceGetCurrentClocksThrottleReasons", unsafe {
+            f(self.device, &mut reasons)
+        })?;
+        Ok(reasons)
+    }
+
     unsafe fn set_clock_offset(&self, clock_type: c_uint, offset_mhz: i32) -> Result<()> {
         let f: Symbol<unsafe extern "C" fn(*mut c_void, *mut NvmlClockOffset) -> c_int> =
             unsafe { self.lib.get(b"nvmlDeviceSetClockOffsets\0")? };
@@ -355,5 +570,83 @@ fn check_nvml(op: &str, code: c_int) -> Result<()> {
         )),
         NVML_ERROR_NOT_SUPPORTED => Err(anyhow!("{op}: not supported on this GPU/driver")),
         other => Err(anyhow!("{op}: NVML error code {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn perf_cap_prioritizes_thermal_over_power_and_notes_secondary() {
+        let info = interpret_perf_cap(
+            NVML_CLOCKS_EVENT_REASON_SW_THERMAL_SLOWDOWN | NVML_CLOCKS_EVENT_REASON_SW_POWER_CAP,
+            99,
+            2400,
+            0,
+            180.0,
+            180,
+            200,
+        );
+        assert_eq!(info.short_label, "THRM");
+        assert_eq!(info.severity, PerfCapSeverity::Danger);
+        assert!(info.explanation.contains("Power Limit"));
+    }
+
+    #[test]
+    fn perf_cap_detects_sustained_power_limit_even_when_nvml_reports_reliability() {
+        // Matches real RTX 5060 Ti behavior: settled at 149.95 W / 150 W while NVML reports 0x400
+        let info = interpret_perf_cap(
+            NVML_CLOCKS_EVENT_REASON_RELIABILITY,
+            99,
+            2650,
+            0,
+            149.95,
+            150,
+            180,
+        );
+        assert_eq!(info.short_label, "PWR");
+        assert_eq!(info.severity, PerfCapSeverity::Warn);
+        assert!(info.explanation.contains("150 / 150 W"));
+        assert!(info.explanation.contains("Raise Power Limit"));
+    }
+
+    #[test]
+    fn perf_cap_power_limit_at_max_omits_raise_power_limit_advice() {
+        let info = interpret_perf_cap(
+            NVML_CLOCKS_EVENT_REASON_SW_POWER_CAP,
+            99,
+            2700,
+            0,
+            180.0,
+            180,
+            180,
+        );
+        assert_eq!(info.short_label, "PWR");
+        assert!(!info.explanation.contains("Raise Power Limit"));
+        assert!(info.explanation.contains("hardware maximum"));
+    }
+
+    #[test]
+    fn perf_cap_identifies_voltage_ceiling_when_loaded_with_power_headroom() {
+        let info =
+            interpret_perf_cap(NVML_CLOCKS_EVENT_REASON_RELIABILITY, 96, 2750, 0, 125.0, 180, 180);
+        assert_eq!(info.short_label, "V-CEIL");
+        assert_eq!(info.severity, PerfCapSeverity::Good);
+    }
+
+    #[test]
+    fn perf_cap_identifies_clock_cap_when_undervolt_cap_is_active() {
+        let info = interpret_perf_cap(0, 92, 2685, 2700, 130.0, 180, 180);
+        assert_eq!(info.short_label, "CLK CAP");
+        assert_eq!(info.severity, PerfCapSeverity::Info);
+    }
+
+    #[test]
+    fn perf_cap_identifies_idle_and_util_limited() {
+        let idle = interpret_perf_cap(NVML_CLOCKS_EVENT_REASON_GPU_IDLE, 4, 210, 0, 12.0, 180, 180);
+        assert_eq!(idle.short_label, "IDLE");
+        let util = interpret_perf_cap(0, 48, 2100, 0, 75.0, 180, 180);
+        assert_eq!(util.short_label, "UTIL");
     }
 }

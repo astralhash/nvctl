@@ -4,6 +4,8 @@ use crate::metrics::{
     CpuMonitor, ForegroundProcess, inspect_process, is_excluded_process, is_non_3d_fullscreen_app,
     is_window_fullscreen, query_foreground_pid, query_foreground_window,
 };
+use crate::nvml::{PerfCapSeverity, interpret_perf_cap};
+use crate::profile::{self, OverlayPosition, OverlaySettings};
 use crate::tray;
 use anyhow::Result;
 use gpui::{
@@ -18,7 +20,12 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, POINT, RECT,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
@@ -32,11 +39,68 @@ const HUD_MUTED: u32 = 0x9aa4b8;
 const HUD_ACCENT: u32 = 0x76b900;
 const HUD_CYAN: u32 = 0x38bdf8;
 const HUD_WARN: u32 = 0xf59e0b;
+const HUD_DANGER: u32 = 0xef4444;
 
 const OVERLAY_W: f32 = 344.0;
 const OVERLAY_H: f32 = 228.0;
+const BAR_W: f32 = 900.0;
+const BAR_H: f32 = 34.0;
+const OVERLAY_MARGIN: f32 = 16.0;
+const BAR_TOP_MARGIN: f32 = 8.0;
 const GRAPH_W: f32 = 320.0;
 const GRAPH_H: f32 = 52.0;
+
+fn primary_monitor_rect() -> RECT {
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        if !hmon.0.is_null() {
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                return mi.rcMonitor;
+            }
+        }
+    }
+    RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1080,
+    }
+}
+
+fn compute_physical_bounds(settings: OverlaySettings, scale: f32, mon: RECT) -> (i32, i32, i32, i32) {
+    let mon_w = (mon.right - mon.left).max(640);
+    let mon_h = (mon.bottom - mon.top).max(480);
+    let eff_scale = scale * settings.scale_factor();
+    let margin = (OVERLAY_MARGIN * scale).round() as i32;
+
+    if settings.position.is_bar() {
+        let max_w = (mon_w - margin * 2).max(420);
+        let w = ((BAR_W * eff_scale).round() as i32).min(max_w);
+        let h = ((BAR_H * eff_scale).round() as i32).min((mon_h - margin * 2).max(28));
+        let edge_m = (BAR_TOP_MARGIN * scale).round() as i32;
+        let x = mon.left + (mon_w - w) / 2;
+        let y = match settings.position {
+            OverlayPosition::BottomBar => mon.bottom - h - edge_m,
+            _ => mon.top + edge_m,
+        };
+        (x, y, w, h)
+    } else {
+        let w = ((OVERLAY_W * eff_scale).round() as i32).min((mon_w - margin * 2).max(260));
+        let h = ((OVERLAY_H * eff_scale).round() as i32).min((mon_h - margin * 2).max(160));
+        let (x, y) = match settings.position {
+            OverlayPosition::TopLeft => (mon.left + margin, mon.top + margin),
+            OverlayPosition::TopRight => (mon.right - w - margin, mon.top + margin),
+            OverlayPosition::BottomLeft => (mon.left + margin, mon.bottom - h - margin),
+            OverlayPosition::BottomRight => (mon.right - w - margin, mon.bottom - h - margin),
+            OverlayPosition::TopBar | OverlayPosition::BottomBar => unreachable!(),
+        };
+        (x, y, w, h)
+    }
+}
 
 #[derive(Clone)]
 pub struct OverlayHandle {
@@ -44,6 +108,7 @@ pub struct OverlayHandle {
     visible: Arc<AtomicBool>,
     waiting_for_3d: Arc<AtomicBool>,
     scale_bits: Arc<AtomicU32>,
+    settings: Arc<Mutex<OverlaySettings>>,
 }
 
 impl OverlayHandle {
@@ -53,6 +118,29 @@ impl OverlayHandle {
             visible: Arc::new(AtomicBool::new(false)),
             waiting_for_3d: Arc::new(AtomicBool::new(false)),
             scale_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            settings: Arc::new(Mutex::new(profile::load_overlay_settings())),
+        }
+    }
+
+    pub fn settings(&self) -> OverlaySettings {
+        self.settings
+            .lock()
+            .map(|s| *s)
+            .unwrap_or_default()
+    }
+
+    pub fn reload_settings(&self) {
+        let next = profile::load_overlay_settings();
+        if let Ok(mut s) = self.settings.lock() {
+            *s = next;
+        }
+        let raw = self.hwnd.load(Ordering::SeqCst);
+        if raw != 0 {
+            let hwnd = HWND(raw as *mut _);
+            let (x, y, w, h) = self.physical_bounds();
+            unsafe {
+                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
+            }
         }
     }
 
@@ -75,11 +163,7 @@ impl OverlayHandle {
 
     fn physical_bounds(&self) -> (i32, i32, i32, i32) {
         let scale = f32::from_bits(self.scale_bits.load(Ordering::Relaxed));
-        let x = (16.0 * scale).round() as i32;
-        let y = (16.0 * scale).round() as i32;
-        let w = (OVERLAY_W * scale).round() as i32;
-        let h = (OVERLAY_H * scale).round() as i32;
-        (x, y, w, h)
+        compute_physical_bounds(self.settings(), scale, primary_monitor_rect())
     }
 
     pub fn set_visible(&self, show: bool) {
@@ -134,6 +218,9 @@ struct OverlayData {
     vram_used_mb: u64,
     vram_total_mb: u64,
     power_w: f32,
+    power_limit_w: u32,
+    power_limit_max_w: u32,
+    perf_cap_reasons: u64,
     fan_pct: u32,
     fan_rpm: u32,
     // CPU
@@ -355,6 +442,8 @@ impl Drop for OverlaySingletonGuard {
 
 struct OverlayView {
     data: OverlayData,
+    handle: OverlayHandle,
+    settings: OverlaySettings,
     _tracer: Option<Arc<PresentTracer>>,
     _singleton: OverlaySingletonGuard,
 }
@@ -508,6 +597,9 @@ impl OverlayView {
                                 d.vram_used_mb = live.telemetry.vram_used_mb;
                                 d.vram_total_mb = live.telemetry.vram_total_mb;
                                 d.power_w = live.telemetry.power_draw_w;
+                                d.power_limit_w = live.telemetry.power_limit.current_w;
+                                d.power_limit_max_w = live.telemetry.power_limit.max_w;
+                                d.perf_cap_reasons = live.telemetry.perf_cap_reasons;
                                 if let Some(f) = live.fans.first() {
                                     d.fan_pct = f.speed_pct;
                                     d.fan_rpm = f.rpm;
@@ -558,6 +650,7 @@ impl OverlayView {
 
                 let updated = this.update(cx, |view, cx| {
                     view.data = next;
+                    view.settings = view.handle.settings();
                     cx.notify();
                 });
                 if updated.is_err() {
@@ -567,20 +660,43 @@ impl OverlayView {
         })
         .detach();
 
+        let initial_settings = handle.settings();
         Self {
             data: OverlayData {
                 etw_status: etw_err,
                 ..Default::default()
             },
+            handle,
+            settings: initial_settings,
             _tracer: tracer,
             _singleton: singleton,
         }
     }
 }
 
+fn perf_cap_hud_colors(severity: PerfCapSeverity) -> (u32, u32) {
+    match severity {
+        PerfCapSeverity::Danger => (HUD_DANGER, 0xef444433),
+        PerfCapSeverity::Warn => (HUD_WARN, 0xf59e0b33),
+        PerfCapSeverity::Info => (HUD_CYAN, 0x38bdf833),
+        PerfCapSeverity::Good => (HUD_ACCENT, 0x76b90033),
+        PerfCapSeverity::Neutral => (HUD_MUTED, 0x9aa4b826),
+    }
+}
+
 impl Render for OverlayView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let d = &self.data;
+        let perf_cap = interpret_perf_cap(
+            d.perf_cap_reasons,
+            d.gpu_util_pct,
+            d.core_mhz,
+            0,
+            d.power_w,
+            d.power_limit_w,
+            d.power_limit_max_w,
+        );
+        let (pc_fg, pc_bg) = perf_cap_hud_colors(perf_cap.severity);
 
         let api_label = if !d.fg.detected_api.is_empty() {
             d.fg.detected_api
@@ -624,6 +740,207 @@ impl Render for OverlayView {
         } else {
             "--".to_string()
         };
+
+        let vram_gb_used = d.vram_used_mb as f32 / 1024.0;
+        let vram_gb_tot = d.vram_total_mb as f32 / 1024.0;
+        let s = self.settings.scale_factor();
+        let spx = |v: f32| px(v * s);
+
+        if self.settings.position.is_bar() {
+            let sep = || div().w(px(1.0)).h(spx(14.0)).bg(rgba(0xffffff22));
+            return div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .size_full()
+                .px(spx(12.0))
+                .gap(spx(10.0))
+                .rounded(spx(8.0))
+                .bg(rgba(0x0b0e14dc))
+                .border_1()
+                .border_color(rgba(0x272e3dcc))
+                .text_color(rgb(HUD_TEXT))
+                .text_size(spx(12.5))
+                .overflow_hidden()
+                // FPS + optional FG + 1% low + frametime
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(spx(8.0))
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .flex()
+                                .items_baseline()
+                                .gap(spx(4.0))
+                                .child(
+                                    div()
+                                        .text_size(spx(15.0))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(rgb(HUD_ACCENT))
+                                        .child(fps_str),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(spx(11.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(HUD_MUTED))
+                                        .child(if fg_badge.is_some() { "OUT" } else { "FPS" }),
+                                ),
+                        )
+                        .when_some(fg_badge, |el, badge| {
+                            el.child(
+                                div()
+                                    .px(spx(5.0))
+                                    .py(spx(1.0))
+                                    .rounded(spx(3.0))
+                                    .bg(rgba(0x38bdf833))
+                                    .text_size(spx(11.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(HUD_CYAN))
+                                    .child(badge),
+                            )
+                        })
+                        .when_some(real_fps_str, |el, r| {
+                            el.child(
+                                div()
+                                    .text_size(spx(12.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(HUD_TEXT))
+                                    .child(r),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_baseline()
+                                .gap(spx(3.0))
+                                .child(
+                                    div()
+                                        .text_size(spx(11.0))
+                                        .text_color(rgb(HUD_MUTED))
+                                        .child("1%"),
+                                )
+                                .child(
+                                    div()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(rgb(HUD_WARN))
+                                        .child(low1_val),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(HUD_CYAN))
+                                .child(ms_str),
+                        ),
+                )
+                .child(sep())
+                // GPU + PerfCap
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(spx(7.0))
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(HUD_MUTED))
+                                .child("GPU"),
+                        )
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(rgb(HUD_TEXT))
+                                .child(format!("{}%", d.gpu_util_pct)),
+                        )
+                        .child(
+                            div()
+                                .text_color(rgb(HUD_MUTED))
+                                .child(format!("{}°C · {} MHz", d.temp_c, d.core_mhz)),
+                        )
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(HUD_CYAN))
+                                .child(format!("{:.0}W", d.power_w)),
+                        )
+                        .child(
+                            div()
+                                .px(spx(5.0))
+                                .py(spx(1.0))
+                                .rounded(spx(3.0))
+                                .bg(rgba(pc_bg))
+                                .text_size(spx(10.5))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(rgb(pc_fg))
+                                .child(perf_cap.short_label),
+                        ),
+                )
+                .child(sep())
+                // VRAM + Fan + CPU + API
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(spx(10.0))
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .flex()
+                                .items_baseline()
+                                .gap(spx(4.0))
+                                .child(div().text_color(rgb(HUD_MUTED)).child("MEM"))
+                                .child(
+                                    div()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .child(format!("{:.1}/{:.0}G", vram_gb_used, vram_gb_tot)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_baseline()
+                                .gap(spx(4.0))
+                                .child(div().text_color(rgb(HUD_MUTED)).child("FAN"))
+                                .child(
+                                    div()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .child(format!("{}%", d.fan_pct)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_baseline()
+                                .gap(spx(4.0))
+                                .child(div().text_color(rgb(HUD_MUTED)).child("CPU"))
+                                .child(
+                                    div()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .child(format!("{:.0}%", d.cpu_pct)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px(spx(5.0))
+                                .py(spx(1.0))
+                                .rounded(spx(3.0))
+                                .bg(rgba(0xffffff14))
+                                .text_size(spx(10.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(HUD_MUTED))
+                                .child(if d.etw_status.is_some() {
+                                    "Admin?"
+                                } else {
+                                    api_label
+                                }),
+                        ),
+                );
+        }
 
         let frametimes = d.frames.frametimes_ms.clone();
 
@@ -678,21 +995,19 @@ impl Render for OverlayView {
                 }
             },
         )
-        .w(px(GRAPH_W))
-        .h(px(GRAPH_H));
+        .w(spx(GRAPH_W))
+        .h(spx(GRAPH_H));
 
-        let vram_gb_used = d.vram_used_mb as f32 / 1024.0;
-        let vram_gb_tot = d.vram_total_mb as f32 / 1024.0;
-        let row_font = px(13.5);
-        let label_w = px(40.0);
+        let row_font = spx(13.5);
+        let label_w = spx(40.0);
 
         div()
             .flex()
             .flex_col()
             .size_full()
-            .gap(px(6.0))
-            .p(px(12.0))
-            .rounded(px(10.0))
+            .gap(spx(6.0))
+            .p(spx(12.0))
+            .rounded(spx(10.0))
             .bg(rgba(0x0b0e14d8))
             .border_1()
             .border_color(rgba(0x272e3dcc))
@@ -707,18 +1022,18 @@ impl Render for OverlayView {
                         div()
                             .flex()
                             .items_baseline()
-                            .gap(px(6.0))
+                            .gap(spx(6.0))
                             .child(
                                 div()
-                                    .text_size(px(26.0))
-                                    .line_height(px(28.0))
+                                    .text_size(spx(26.0))
+                                    .line_height(spx(28.0))
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(rgb(HUD_ACCENT))
                                     .child(fps_str),
                             )
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(spx(13.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(HUD_MUTED))
                                     .child(if fg_badge.is_some() { "OUT" } else { "FPS" }),
@@ -726,11 +1041,11 @@ impl Render for OverlayView {
                             .when_some(fg_badge, |el, badge| {
                                 el.child(
                                     div()
-                                        .px(px(6.0))
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
+                                        .px(spx(6.0))
+                                        .py(spx(1.0))
+                                        .rounded(spx(4.0))
                                         .bg(rgba(0x38bdf833))
-                                        .text_size(px(12.0))
+                                        .text_size(spx(12.0))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(rgb(HUD_CYAN))
                                         .child(badge),
@@ -741,11 +1056,11 @@ impl Render for OverlayView {
                         div()
                             .flex()
                             .items_baseline()
-                            .gap(px(10.0))
+                            .gap(spx(10.0))
                             .when_some(real_fps_str, |el, r| {
                                 el.child(
                                     div()
-                                        .text_size(px(13.5))
+                                        .text_size(spx(13.5))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(rgb(HUD_TEXT))
                                         .child(r),
@@ -755,17 +1070,17 @@ impl Render for OverlayView {
                                 div()
                                     .flex()
                                     .items_baseline()
-                                    .gap(px(4.0))
+                                    .gap(spx(4.0))
                                     .child(
                                         div()
-                                            .text_size(px(12.5))
+                                            .text_size(spx(12.5))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(rgb(HUD_MUTED))
                                             .child("1%"),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(16.0))
+                                            .text_size(spx(16.0))
                                             .font_weight(gpui::FontWeight::BOLD)
                                             .text_color(rgb(HUD_WARN))
                                             .child(low1_val),
@@ -777,9 +1092,9 @@ impl Render for OverlayView {
             .child(
                 div()
                     .relative()
-                    .w(px(GRAPH_W))
-                    .h(px(GRAPH_H))
-                    .rounded(px(5.0))
+                    .w(spx(GRAPH_W))
+                    .h(spx(GRAPH_H))
+                    .rounded(spx(5.0))
                     .bg(rgba(0x05070ad8))
                     .border_1()
                     .border_color(rgba(0x272e3d99))
@@ -788,13 +1103,13 @@ impl Render for OverlayView {
                     .child(
                         div()
                             .absolute()
-                            .top(px(4.0))
-                            .left(px(6.0))
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(px(3.0))
+                            .top(spx(4.0))
+                            .left(spx(6.0))
+                            .px(spx(5.0))
+                            .py(spx(1.0))
+                            .rounded(spx(3.0))
                             .bg(rgba(0x0b0e14cc))
-                            .text_size(px(11.5))
+                            .text_size(spx(11.5))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(HUD_MUTED))
                             .child(if d.etw_status.is_some() {
@@ -806,13 +1121,13 @@ impl Render for OverlayView {
                     .child(
                         div()
                             .absolute()
-                            .top(px(3.0))
-                            .right(px(6.0))
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(px(3.0))
+                            .top(spx(3.0))
+                            .right(spx(6.0))
+                            .px(spx(5.0))
+                            .py(spx(1.0))
+                            .rounded(spx(3.0))
                             .bg(rgba(0x0b0e14cc))
-                            .text_size(px(13.0))
+                            .text_size(spx(13.0))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(HUD_CYAN))
                             .child(ms_str),
@@ -825,7 +1140,7 @@ impl Render for OverlayView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(spx(4.0))
                     .text_size(row_font)
                     // GPU load, temp, clock + wattage
                     .child(
@@ -837,7 +1152,7 @@ impl Render for OverlayView {
                                 div()
                                     .flex()
                                     .items_baseline()
-                                    .gap(px(6.0))
+                                    .gap(spx(6.0))
                                     .child(
                                         div()
                                             .w(label_w)
@@ -859,9 +1174,26 @@ impl Render for OverlayView {
                             )
                             .child(
                                 div()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(HUD_CYAN))
-                                    .child(format!("{:.0} W", d.power_w)),
+                                    .flex()
+                                    .items_center()
+                                    .gap(spx(5.0))
+                                    .child(
+                                        div()
+                                            .px(spx(5.0))
+                                            .py(spx(1.0))
+                                            .rounded(spx(3.0))
+                                            .bg(rgba(pc_bg))
+                                            .text_size(spx(10.5))
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(rgb(pc_fg))
+                                            .child(perf_cap.short_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(HUD_CYAN))
+                                            .child(format!("{:.0} W", d.power_w)),
+                                    ),
                             ),
                     )
                     // Fan speed + RPM
@@ -874,7 +1206,7 @@ impl Render for OverlayView {
                                 div()
                                     .flex()
                                     .items_baseline()
-                                    .gap(px(6.0))
+                                    .gap(spx(6.0))
                                     .child(
                                         div()
                                             .w(label_w)
@@ -905,7 +1237,7 @@ impl Render for OverlayView {
                                 div()
                                     .flex()
                                     .items_baseline()
-                                    .gap(px(6.0))
+                                    .gap(spx(6.0))
                                     .child(
                                         div()
                                             .w(label_w)
@@ -936,7 +1268,7 @@ impl Render for OverlayView {
                                 div()
                                     .flex()
                                     .items_baseline()
-                                    .gap(px(6.0))
+                                    .gap(spx(6.0))
                                     .child(
                                         div()
                                             .w(label_w)
@@ -954,7 +1286,7 @@ impl Render for OverlayView {
                             .when(!exe_label.is_empty(), |el| {
                                 el.child(
                                     div()
-                                        .text_size(px(12.5))
+                                        .text_size(spx(12.5))
                                         .text_color(rgb(HUD_MUTED))
                                         .child(exe_label),
                                 )
@@ -977,9 +1309,16 @@ pub fn open_overlay_window(
     };
     handle.visible.store(!wait_for_3d, Ordering::SeqCst);
     handle.waiting_for_3d.store(wait_for_3d, Ordering::SeqCst);
+    let initial_settings = handle.settings();
+    let s = initial_settings.scale_factor();
+    let (init_w, init_h) = if initial_settings.position.is_bar() {
+        (BAR_W * s, BAR_H * s)
+    } else {
+        (OVERLAY_W * s, OVERLAY_H * s)
+    };
     let bounds = Bounds::new(
-        point(px(16.0), px(16.0)),
-        size(px(OVERLAY_W), px(OVERLAY_H)),
+        point(px(OVERLAY_MARGIN), px(OVERLAY_MARGIN)),
+        size(px(init_w), px(init_h)),
     );
     cx.open_window(
         WindowOptions {
@@ -1043,4 +1382,87 @@ pub fn run_standalone_overlay(gpu_index: u32, wait_for_3d: bool) -> Result<()> {
         let _ = open_overlay_window(gpu.clone(), handle.clone(), wait_for_3d, cx);
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mon_1440p() -> RECT {
+        RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        }
+    }
+
+    #[test]
+    fn card_positions_in_all_four_corners() {
+        let mon = mon_1440p();
+        let tl = compute_physical_bounds(
+            OverlaySettings {
+                position: OverlayPosition::TopLeft,
+                scale_pct: 100,
+            },
+            1.0,
+            mon,
+        );
+        let tr = compute_physical_bounds(
+            OverlaySettings {
+                position: OverlayPosition::TopRight,
+                scale_pct: 100,
+            },
+            1.0,
+            mon,
+        );
+        let bl = compute_physical_bounds(
+            OverlaySettings {
+                position: OverlayPosition::BottomLeft,
+                scale_pct: 100,
+            },
+            1.0,
+            mon,
+        );
+        let br = compute_physical_bounds(
+            OverlaySettings {
+                position: OverlayPosition::BottomRight,
+                scale_pct: 100,
+            },
+            1.0,
+            mon,
+        );
+
+        assert_eq!(tl, (16, 16, 344, 228));
+        assert_eq!(tr, (2560 - 344 - 16, 16, 344, 228));
+        assert_eq!(bl, (16, 1440 - 228 - 16, 344, 228));
+        assert_eq!(br, (2560 - 344 - 16, 1440 - 228 - 16, 344, 228));
+    }
+
+    #[test]
+    fn top_and_bottom_bar_modes_and_scaling() {
+        let mon = mon_1440p();
+        let top = compute_physical_bounds(
+            OverlaySettings {
+                position: OverlayPosition::TopBar,
+                scale_pct: 100,
+            },
+            1.0,
+            mon,
+        );
+        assert_eq!(top, ((2560 - 900) / 2, 8, 900, 34));
+
+        let bottom_150 = compute_physical_bounds(
+            OverlaySettings {
+                position: OverlayPosition::BottomBar,
+                scale_pct: 150,
+            },
+            1.0,
+            mon,
+        );
+        assert_eq!(bottom_150.2, 1350);
+        assert_eq!(bottom_150.3, 51);
+        assert_eq!(bottom_150.0, (2560 - 1350) / 2);
+        assert_eq!(bottom_150.1, 1440 - 51 - 8);
+    }
 }

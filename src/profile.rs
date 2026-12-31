@@ -13,6 +13,63 @@ pub enum SavedFanMode {
     Manual,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum OverlayPosition {
+    #[default]
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+    TopBar,
+    BottomBar,
+}
+
+impl OverlayPosition {
+    pub fn is_bar(self) -> bool {
+        matches!(self, Self::TopBar | Self::BottomBar)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TopLeft => "Top-Left",
+            Self::TopRight => "Top-Right",
+            Self::BottomLeft => "Bottom-Left",
+            Self::BottomRight => "Bottom-Right",
+            Self::TopBar => "Top Bar",
+            Self::BottomBar => "Bottom Bar",
+        }
+    }
+}
+
+pub const OVERLAY_SCALE_OPTIONS: [u32; 5] = [100, 125, 150, 175, 200];
+
+fn default_overlay_scale_pct() -> u32 {
+    100
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlaySettings {
+    #[serde(default)]
+    pub position: OverlayPosition,
+    #[serde(default = "default_overlay_scale_pct")]
+    pub scale_pct: u32,
+}
+
+impl Default for OverlaySettings {
+    fn default() -> Self {
+        Self {
+            position: OverlayPosition::TopLeft,
+            scale_pct: 100,
+        }
+    }
+}
+
+impl OverlaySettings {
+    pub fn scale_factor(self) -> f32 {
+        (self.scale_pct.clamp(100, 200) as f32) / 100.0
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Profile {
     pub core_offset_mhz: i32,
@@ -126,6 +183,7 @@ pub fn list_named_presets() -> Vec<String> {
         if stem.eq_ignore_ascii_case("default")
             || stem.eq_ignore_ascii_case("factory_curve")
             || stem.eq_ignore_ascii_case("autotune_state")
+            || stem.eq_ignore_ascii_case("overlay_settings")
         {
             continue;
         }
@@ -161,6 +219,24 @@ pub fn load_factory_backup() -> Option<[FanCurvePoint; 3]> {
     serde_json::from_str::<FactoryBackup>(&data)
         .ok()
         .map(|b| b.firmware_fan_curve)
+}
+
+pub fn load_overlay_settings() -> OverlaySettings {
+    let Ok(dir) = config_dir() else {
+        return OverlaySettings::default();
+    };
+    let path = dir.join("overlay_settings.json");
+    let Ok(data) = fs::read_to_string(path) else {
+        return OverlaySettings::default();
+    };
+    serde_json::from_str::<OverlaySettings>(&data).unwrap_or_default()
+}
+
+pub fn save_overlay_settings(settings: &OverlaySettings) -> Result<PathBuf> {
+    let path = config_dir()?.join("overlay_settings.json");
+    let json = serde_json::to_string_pretty(settings)?;
+    fs::write(&path, json)?;
+    Ok(path)
 }
 
 pub fn write_apply_log(message: &str) {
@@ -305,5 +381,23 @@ mod tests {
         assert_eq!(sanitize_preset_name("  Silent UV 2700! "), "Silent-UV-2700");
         assert_eq!(sanitize_preset_name("quiet_game-1"), "quiet_game-1");
         assert_eq!(sanitize_preset_name("   "), "");
+    }
+
+    #[test]
+    fn overlay_settings_defaults_and_roundtrips() {
+        let empty: OverlaySettings = serde_json::from_str("{}").expect("empty defaults");
+        assert_eq!(empty.position, OverlayPosition::TopLeft);
+        assert_eq!(empty.scale_pct, 100);
+
+        let custom = OverlaySettings {
+            position: OverlayPosition::BottomBar,
+            scale_pct: 150,
+        };
+        let json = serde_json::to_string(&custom).expect("serialize overlay settings");
+        let parsed: OverlaySettings =
+            serde_json::from_str(&json).expect("deserialize overlay settings");
+        assert_eq!(parsed, custom);
+        assert!(parsed.position.is_bar());
+        assert!((parsed.scale_factor() - 1.5).abs() < 0.001);
     }
 }
