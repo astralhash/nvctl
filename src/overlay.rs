@@ -43,8 +43,8 @@ const HUD_DANGER: u32 = 0xef4444;
 
 const OVERLAY_W: f32 = 344.0;
 const OVERLAY_H: f32 = 228.0;
-const BAR_W: f32 = 900.0;
-const BAR_H: f32 = 34.0;
+const BAR_W: f32 = 1060.0;
+const BAR_H: f32 = 44.0;
 const OVERLAY_MARGIN: f32 = 16.0;
 const BAR_TOP_MARGIN: f32 = 8.0;
 const GRAPH_W: f32 = 320.0;
@@ -747,44 +747,45 @@ impl Render for OverlayView {
         let spx = |v: f32| px(v * s);
 
         if self.settings.position.is_bar() {
-            let sep = || div().w(px(1.0)).h(spx(14.0)).bg(rgba(0xffffff22));
+            let sep = || div().w(px(1.0)).h(spx(18.0)).bg(rgba(0xffffff22));
             return div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
                 .size_full()
-                .px(spx(12.0))
-                .gap(spx(10.0))
-                .rounded(spx(8.0))
-                .bg(rgba(0x0b0e14dc))
+                .px(spx(14.0))
+                .gap(spx(12.0))
+                .rounded(spx(10.0))
+                .bg(rgba(0x0b0e14d8))
                 .border_1()
                 .border_color(rgba(0x272e3dcc))
                 .text_color(rgb(HUD_TEXT))
-                .text_size(spx(12.5))
+                .text_size(spx(13.5))
                 .overflow_hidden()
                 // FPS + optional FG + 1% low + frametime
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(spx(8.0))
+                        .gap(spx(10.0))
                         .flex_shrink_0()
                         .child(
                             div()
                                 .flex()
                                 .items_baseline()
-                                .gap(spx(4.0))
+                                .gap(spx(5.0))
                                 .child(
                                     div()
-                                        .text_size(spx(15.0))
+                                        .text_size(spx(22.0))
+                                        .line_height(spx(24.0))
                                         .font_weight(gpui::FontWeight::BOLD)
                                         .text_color(rgb(HUD_ACCENT))
                                         .child(fps_str),
                                 )
                                 .child(
                                     div()
-                                        .text_size(spx(11.0))
+                                        .text_size(spx(13.0))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(rgb(HUD_MUTED))
                                         .child(if fg_badge.is_some() { "OUT" } else { "FPS" }),
@@ -793,11 +794,11 @@ impl Render for OverlayView {
                         .when_some(fg_badge, |el, badge| {
                             el.child(
                                 div()
-                                    .px(spx(5.0))
+                                    .px(spx(6.0))
                                     .py(spx(1.0))
-                                    .rounded(spx(3.0))
+                                    .rounded(spx(4.0))
                                     .bg(rgba(0x38bdf833))
-                                    .text_size(spx(11.0))
+                                    .text_size(spx(12.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(HUD_CYAN))
                                     .child(badge),
@@ -806,7 +807,7 @@ impl Render for OverlayView {
                         .when_some(real_fps_str, |el, r| {
                             el.child(
                                 div()
-                                    .text_size(spx(12.0))
+                                    .text_size(spx(13.5))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(HUD_TEXT))
                                     .child(r),
@@ -816,15 +817,17 @@ impl Render for OverlayView {
                             div()
                                 .flex()
                                 .items_baseline()
-                                .gap(spx(3.0))
+                                .gap(spx(4.0))
                                 .child(
                                     div()
-                                        .text_size(spx(11.0))
+                                        .text_size(spx(12.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(rgb(HUD_MUTED))
                                         .child("1%"),
                                 )
                                 .child(
                                     div()
+                                        .text_size(spx(16.0))
                                         .font_weight(gpui::FontWeight::BOLD)
                                         .text_color(rgb(HUD_WARN))
                                         .child(low1_val),
@@ -832,6 +835,7 @@ impl Render for OverlayView {
                         )
                         .child(
                             div()
+                                .text_size(spx(13.0))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(rgb(HUD_CYAN))
                                 .child(ms_str),
@@ -843,7 +847,7 @@ impl Render for OverlayView {
                     div()
                         .flex()
                         .items_center()
-                        .gap(spx(7.0))
+                        .gap(spx(8.0))
                         .flex_shrink_0()
                         .child(
                             div()
@@ -892,8 +896,13 @@ impl Render for OverlayView {
                             div()
                                 .flex()
                                 .items_baseline()
-                                .gap(spx(4.0))
-                                .child(div().text_color(rgb(HUD_MUTED)).child("MEM"))
+                                .gap(spx(5.0))
+                                .child(
+                                    div()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(HUD_MUTED))
+                                        .child("MEM"),
+                                )
                                 .child(
                                     div()
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -904,8 +913,13 @@ impl Render for OverlayView {
                             div()
                                 .flex()
                                 .items_baseline()
-                                .gap(spx(4.0))
-                                .child(div().text_color(rgb(HUD_MUTED)).child("FAN"))
+                                .gap(spx(5.0))
+                                .child(
+                                    div()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(HUD_MUTED))
+                                        .child("FAN"),
+                                )
                                 .child(
                                     div()
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -916,8 +930,13 @@ impl Render for OverlayView {
                             div()
                                 .flex()
                                 .items_baseline()
-                                .gap(spx(4.0))
-                                .child(div().text_color(rgb(HUD_MUTED)).child("CPU"))
+                                .gap(spx(5.0))
+                                .child(
+                                    div()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(HUD_MUTED))
+                                        .child("CPU"),
+                                )
                                 .child(
                                     div()
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -930,7 +949,7 @@ impl Render for OverlayView {
                                 .py(spx(1.0))
                                 .rounded(spx(3.0))
                                 .bg(rgba(0xffffff14))
-                                .text_size(spx(10.5))
+                                .text_size(spx(11.5))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(rgb(HUD_MUTED))
                                 .child(if d.etw_status.is_some() {
@@ -1450,7 +1469,7 @@ mod tests {
             1.0,
             mon,
         );
-        assert_eq!(top, ((2560 - 900) / 2, 8, 900, 34));
+        assert_eq!(top, ((2560 - 1060) / 2, 8, 1060, 44));
 
         let bottom_150 = compute_physical_bounds(
             OverlaySettings {
@@ -1460,9 +1479,9 @@ mod tests {
             1.0,
             mon,
         );
-        assert_eq!(bottom_150.2, 1350);
-        assert_eq!(bottom_150.3, 51);
-        assert_eq!(bottom_150.0, (2560 - 1350) / 2);
-        assert_eq!(bottom_150.1, 1440 - 51 - 8);
+        assert_eq!(bottom_150.2, 1590);
+        assert_eq!(bottom_150.3, 66);
+        assert_eq!(bottom_150.0, (2560 - 1590) / 2);
+        assert_eq!(bottom_150.1, 1440 - 66 - 8);
     }
 }
