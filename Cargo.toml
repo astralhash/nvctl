@@ -1,6 +1,6 @@
 [package]
 name = "nvctl"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "Lightweight Windows GPU control utility (overclocking, V/F undervolting, firmware fan curves, driver FPS cap, ETW overlay)"
 license = "MIT"
