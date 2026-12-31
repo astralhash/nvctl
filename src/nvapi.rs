@@ -202,6 +202,23 @@ pub struct FanFirmwareLimits {
     pub max_temp_c: u32,
 }
 
+impl FanFirmwareLimits {
+    pub fn from_fans(fans: &[FanStatus]) -> Self {
+        if let Some(f) = fans.first() {
+            Self {
+                min_pct: f.min_pct.min(100),
+                max_pct: f.max_pct.clamp(f.min_pct, 100),
+                min_rpm: f.min_rpm,
+                max_rpm: f.max_rpm.max(f.min_rpm),
+                min_temp_c: 25,
+                max_temp_c: 95,
+            }
+        } else {
+            Self::default()
+        }
+    }
+}
+
 impl Default for FanFirmwareLimits {
     fn default() -> Self {
         Self {
@@ -409,18 +426,7 @@ impl NvApi {
 
     pub fn read_fan_firmware_limits(&self) -> FanFirmwareLimits {
         let fans = self.read_fans().unwrap_or_default();
-        if let Some(f) = fans.first() {
-            FanFirmwareLimits {
-                min_pct: f.min_pct.min(100),
-                max_pct: f.max_pct.clamp(f.min_pct, 100),
-                min_rpm: f.min_rpm,
-                max_rpm: f.max_rpm.max(f.min_rpm),
-                min_temp_c: 25,
-                max_temp_c: 95,
-            }
-        } else {
-            FanFirmwareLimits::default()
-        }
+        FanFirmwareLimits::from_fans(&fans)
     }
 
     pub fn set_firmware_fan_curve(&self, points: [FanCurvePoint; 3]) -> Result<()> {
@@ -528,27 +534,37 @@ impl NvApi {
         })
     }
 
-    pub fn read_fps_limit(&self) -> Result<u32> {
-        self.read_drs_dword(DRS_FRL_FPS_ID)
-    }
-
     pub fn set_fps_limit(&self, fps: u32) -> Result<()> {
         if fps != 0 && !(20..=1000).contains(&fps) {
             return Err(anyhow!("FPS limit must be 0 (off) or between 20 and 1000"));
         }
-        self.write_drs_dword(DRS_FRL_FPS_ID, fps)
-    }
-
-    pub fn read_low_latency_mode(&self) -> Result<LowLatencyMode> {
-        let v = self.read_drs_dword(DRS_PRERENDER_LIMIT_ID)?;
-        Ok(LowLatencyMode::from_dword(v))
+        self.write_drs_dwords(&[(DRS_FRL_FPS_ID, fps)])
     }
 
     pub fn set_low_latency_mode(&self, mode: LowLatencyMode) -> Result<()> {
-        self.write_drs_dword(DRS_PRERENDER_LIMIT_ID, mode.to_dword())
+        self.write_drs_dwords(&[(DRS_PRERENDER_LIMIT_ID, mode.to_dword())])
     }
 
-    fn read_drs_dword(&self, setting_id: u32) -> Result<u32> {
+    /// Reads both global FPS limit and Low Latency Mode in a single DRS session
+    /// (loads the NVIDIA driver profile database once instead of twice).
+    pub fn read_fps_and_low_latency(&self) -> Result<(u32, LowLatencyMode)> {
+        let vals = self.read_drs_dwords(&[DRS_FRL_FPS_ID, DRS_PRERENDER_LIMIT_ID])?;
+        Ok((vals[0], LowLatencyMode::from_dword(vals[1])))
+    }
+
+    /// Writes both global FPS limit and Low Latency Mode in a single DRS session,
+    /// skipping `DRS_SaveSettings` when the active driver profile already matches.
+    pub fn set_fps_and_low_latency(&self, fps: u32, mode: LowLatencyMode) -> Result<()> {
+        if fps != 0 && !(20..=1000).contains(&fps) {
+            return Err(anyhow!("FPS limit must be 0 (off) or between 20 and 1000"));
+        }
+        self.write_drs_dwords(&[
+            (DRS_FRL_FPS_ID, fps),
+            (DRS_PRERENDER_LIMIT_ID, mode.to_dword()),
+        ])
+    }
+
+    fn read_drs_dwords(&self, setting_ids: &[u32]) -> Result<Vec<u32>> {
         let create: unsafe extern "C" fn(*mut *mut c_void) -> c_int =
             resolve_fn(self.qi, ID_DRS_CREATE_SESSION, "DRS_CreateSession")?;
         let load: unsafe extern "C" fn(*mut c_void) -> c_int =
@@ -568,13 +584,21 @@ impl NvApi {
             check_nvapi("DRS_GetBaseProfile", unsafe { base(sess, &mut prof) })?;
 
             let mut setting: Box<NvDrsSetting> = Box::new(unsafe { std::mem::zeroed() });
-            setting.version = (size_of::<NvDrsSetting>() as u32) | (1 << 16);
-            let rc = unsafe { get(sess, prof, setting_id, &mut *setting) };
-            if rc == NVAPI_SETTING_NOT_FOUND {
-                return Ok(0);
+            let mut out = Vec::with_capacity(setting_ids.len());
+            for &setting_id in setting_ids {
+                unsafe {
+                    std::ptr::write_bytes(&mut *setting, 0, 1);
+                }
+                setting.version = (size_of::<NvDrsSetting>() as u32) | (1 << 16);
+                let rc = unsafe { get(sess, prof, setting_id, &mut *setting) };
+                if rc == NVAPI_SETTING_NOT_FOUND {
+                    out.push(0);
+                } else {
+                    check_nvapi("DRS_GetSetting", rc)?;
+                    out.push(setting.current_value.dword_value);
+                }
             }
-            check_nvapi("DRS_GetSetting", rc)?;
-            Ok(setting.current_value.dword_value)
+            Ok(out)
         })();
         unsafe {
             let _ = destroy(sess);
@@ -582,13 +606,15 @@ impl NvApi {
         res
     }
 
-    fn write_drs_dword(&self, setting_id: u32, value: u32) -> Result<()> {
+    fn write_drs_dwords(&self, updates: &[(u32, u32)]) -> Result<()> {
         let create: unsafe extern "C" fn(*mut *mut c_void) -> c_int =
             resolve_fn(self.qi, ID_DRS_CREATE_SESSION, "DRS_CreateSession")?;
         let load: unsafe extern "C" fn(*mut c_void) -> c_int =
             resolve_fn(self.qi, ID_DRS_LOAD_SETTINGS, "DRS_LoadSettings")?;
         let base: unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> c_int =
             resolve_fn(self.qi, ID_DRS_GET_BASE_PROFILE, "DRS_GetBaseProfile")?;
+        let get: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut NvDrsSetting) -> c_int =
+            resolve_fn(self.qi, ID_DRS_GET_SETTING, "DRS_GetSetting")?;
         let set: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut NvDrsSetting) -> c_int =
             resolve_fn(self.qi, ID_DRS_SET_SETTING, "DRS_SetSetting")?;
         let save: unsafe extern "C" fn(*mut c_void) -> c_int =
@@ -604,13 +630,37 @@ impl NvApi {
             check_nvapi("DRS_GetBaseProfile", unsafe { base(sess, &mut prof) })?;
 
             let mut setting: Box<NvDrsSetting> = Box::new(unsafe { std::mem::zeroed() });
-            setting.version = (size_of::<NvDrsSetting>() as u32) | (1 << 16);
-            setting.setting_id = setting_id;
-            setting.setting_type = 0; // NVDRS_DWORD_TYPE
-            setting.current_value.dword_value = value;
+            let mut dirty = false;
+            for &(setting_id, value) in updates {
+                unsafe {
+                    std::ptr::write_bytes(&mut *setting, 0, 1);
+                }
+                setting.version = (size_of::<NvDrsSetting>() as u32) | (1 << 16);
+                let rc = unsafe { get(sess, prof, setting_id, &mut *setting) };
+                let current = if rc == NVAPI_SETTING_NOT_FOUND {
+                    Some(0)
+                } else if rc == 0 {
+                    Some(setting.current_value.dword_value)
+                } else {
+                    None
+                };
+                if current == Some(value) {
+                    continue;
+                }
 
-            check_nvapi("DRS_SetSetting", unsafe { set(sess, prof, &mut *setting) })?;
-            check_nvapi("DRS_SaveSettings", unsafe { save(sess) })?;
+                unsafe {
+                    std::ptr::write_bytes(&mut *setting, 0, 1);
+                }
+                setting.version = (size_of::<NvDrsSetting>() as u32) | (1 << 16);
+                setting.setting_id = setting_id;
+                setting.setting_type = 0; // NVDRS_DWORD_TYPE
+                setting.current_value.dword_value = value;
+                check_nvapi("DRS_SetSetting", unsafe { set(sess, prof, &mut *setting) })?;
+                dirty = true;
+            }
+            if dirty {
+                check_nvapi("DRS_SaveSettings", unsafe { save(sess) })?;
+            }
             Ok(())
         })();
         unsafe {

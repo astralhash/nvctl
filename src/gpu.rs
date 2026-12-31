@@ -46,18 +46,15 @@ impl GpuController {
         self.gpu_index
     }
 
-    pub fn snapshot(&self) -> Result<GpuSnapshot> {
+    /// Fast snapshot (~1.5 ms) that skips slow NVIDIA DRS database loads (`DRS_LoadSettings`).
+    /// `fps_limit` and `low_latency` default to `0` / `Off` and can be populated separately.
+    pub fn snapshot_fast(&self) -> Result<GpuSnapshot> {
         let telemetry = self.nvml.read_telemetry()?;
         let core_voltage_mv = self.nvapi.read_core_voltage_mv().unwrap_or(0);
         let voltage_boost_pct = self.nvapi.read_core_voltage_boost_pct().unwrap_or(0);
         let fans = self.nvapi.read_fans().unwrap_or_default();
-        let fan_limits = self.nvapi.read_fan_firmware_limits();
+        let fan_limits = FanFirmwareLimits::from_fans(&fans);
         let firmware_curve = self.nvapi.read_firmware_fan_curve().ok();
-        let fps_limit = self.nvapi.read_fps_limit().unwrap_or(0);
-        let low_latency = self
-            .nvapi
-            .read_low_latency_mode()
-            .unwrap_or(LowLatencyMode::Off);
         Ok(GpuSnapshot {
             telemetry,
             core_voltage_mv,
@@ -65,10 +62,23 @@ impl GpuController {
             fans,
             fan_limits,
             firmware_curve,
-            fps_limit,
-            low_latency,
+            fps_limit: 0,
+            low_latency: LowLatencyMode::Off,
             is_admin: self.is_admin,
         })
+    }
+
+    pub fn snapshot(&self) -> Result<GpuSnapshot> {
+        let mut snap = self.snapshot_fast()?;
+        if let Ok((fps_limit, low_latency)) = self.nvapi.read_fps_and_low_latency() {
+            snap.fps_limit = fps_limit;
+            snap.low_latency = low_latency;
+        }
+        Ok(snap)
+    }
+
+    pub fn read_fps_and_low_latency(&self) -> Result<(u32, LowLatencyMode)> {
+        self.nvapi.read_fps_and_low_latency()
     }
 
     /// Fast live-telemetry poll for the 1 Hz UI loop.
@@ -122,6 +132,10 @@ impl GpuController {
 
     pub fn set_low_latency_mode(&self, mode: LowLatencyMode) -> Result<()> {
         self.nvapi.set_low_latency_mode(mode)
+    }
+
+    pub fn set_fps_and_low_latency(&self, fps: u32, mode: LowLatencyMode) -> Result<()> {
+        self.nvapi.set_fps_and_low_latency(fps, mode)
     }
 
     pub fn active_fan_mode(fans: &[FanStatus]) -> FanMode {

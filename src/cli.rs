@@ -30,7 +30,11 @@ pub enum Command {
     /// Launch the GPUI desktop interface (default when no subcommand is given)
     Gui,
     /// Launch only the transparent performance overlay HUD (toggle with Ctrl+Shift+O)
-    Overlay,
+    Overlay {
+        /// Start hidden on the desktop and auto-show when the first fullscreen 3D app starts
+        #[arg(long)]
+        wait_for_3d: bool,
+    },
     /// Show live GPU telemetry, offsets, fan status, firmware curve, and FPS limit
     Status,
     /// Set GPU core offset, memory offset, voltage boost %, max clock cap, and/or power limit
@@ -228,15 +232,15 @@ pub fn run_cli(gpu_index: u32, cmd: Command) -> Result<()> {
         GpuController::open(gpu_index)?
     };
 
-    // Capture factory firmware curve backup on first run if available
-    if let Ok(snap) = gpu.snapshot() {
+    // Capture factory firmware curve backup on first run if available (fast non-DRS query)
+    if let Ok(snap) = gpu.snapshot_fast() {
         if let Some(curve) = snap.firmware_curve {
             let _ = profile::ensure_factory_backup(curve);
         }
     }
 
     match cmd {
-        Command::Gui | Command::Overlay => unreachable!("handled in main"),
+        Command::Gui | Command::Overlay { .. } => unreachable!("handled in main"),
         Command::Status => {
             let s = gpu.snapshot()?;
             let t = &s.telemetry;

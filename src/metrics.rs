@@ -1,5 +1,13 @@
 use libloading::Library;
 use std::ffi::c_void;
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GWL_STYLE, GetClientRect, GetDesktopWindow, GetForegroundWindow, GetShellWindow,
+    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_CAPTION,
+};
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -115,25 +123,143 @@ pub fn is_excluded_process(exe_name: &str) -> bool {
     )
 }
 
-pub fn query_foreground_pid() -> Option<u32> {
-    unsafe {
-        let u32_lib = Library::new("user32.dll").ok()?;
-        let get_fg = u32_lib
-            .get::<unsafe extern "system" fn() -> *mut c_void>(b"GetForegroundWindow\0")
-            .ok()?;
-        let get_pid = u32_lib
-            .get::<unsafe extern "system" fn(*mut c_void, *mut u32) -> u32>(
-                b"GetWindowThreadProcessId\0",
-            )
-            .ok()?;
+/// Returns true for non-3D desktop apps (browsers, media players, editors, remote desktop)
+/// that may load D3D11/OpenGL for hardware-accelerated UI/video and go fullscreen without
+/// being a 3D game or 3D application.
+pub fn is_non_3d_fullscreen_app(exe_name: &str) -> bool {
+    let lower = exe_name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "chrome.exe"
+            | "msedge.exe"
+            | "firefox.exe"
+            | "brave.exe"
+            | "opera.exe"
+            | "vivaldi.exe"
+            | "waterfox.exe"
+            | "zen.exe"
+            | "librewolf.exe"
+            | "arc.exe"
+            | "iexplore.exe"
+            | "vlc.exe"
+            | "mpv.exe"
+            | "mpc-hc.exe"
+            | "mpc-hc64.exe"
+            | "mpc-be.exe"
+            | "mpc-be64.exe"
+            | "potplayermini.exe"
+            | "potplayermini64.exe"
+            | "wmplayer.exe"
+            | "video.ui.exe"
+            | "microsoft.media.player.exe"
+            | "code.exe"
+            | "devenv.exe"
+            | "discord.exe"
+            | "spotify.exe"
+            | "slack.exe"
+            | "teams.exe"
+            | "ms-teams.exe"
+            | "zoom.exe"
+            | "obs64.exe"
+            | "obs32.exe"
+            | "mstsc.exe"
+            | "msrdc.exe"
+            | "powerpnt.exe"
+            | "winword.exe"
+            | "excel.exe"
+            | "acrobat.exe"
+            | "acrord32.exe"
+            | "photos.exe"
+            | "microsoft.photos.exe"
+            | "photosapp.exe"
+    )
+}
 
-        let hwnd = get_fg();
-        if hwnd.is_null() {
+pub fn query_foreground_window() -> Option<(u32, HWND)> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
             return None;
         }
         let mut pid: u32 = 0;
-        get_pid(hwnd, &mut pid);
-        if pid == 0 { None } else { Some(pid) }
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 { None } else { Some((pid, hwnd)) }
+    }
+}
+
+pub fn query_foreground_pid() -> Option<u32> {
+    query_foreground_window().map(|(pid, _)| pid)
+}
+
+fn is_rect_fullscreen(
+    win_rect: RECT,
+    mon_rect: RECT,
+    has_caption: bool,
+    client_size: Option<(i32, i32)>,
+) -> bool {
+    let covers_monitor = win_rect.left <= mon_rect.left
+        && win_rect.top <= mon_rect.top
+        && win_rect.right >= mon_rect.right
+        && win_rect.bottom >= mon_rect.bottom;
+    if !covers_monitor {
+        return false;
+    }
+
+    // Distinguish true fullscreen (borderless or exclusive) from a normal maximized
+    // window on a monitor with an auto-hidden taskbar.
+    if !has_caption {
+        return true;
+    }
+
+    if let Some((client_w, client_h)) = client_size {
+        let mon_w = mon_rect.right - mon_rect.left;
+        let mon_h = mon_rect.bottom - mon_rect.top;
+        return client_w >= mon_w - 4 && client_h >= mon_h - 4;
+    }
+    false
+}
+
+/// Returns true if `hwnd` is a visible, non-minimized fullscreen window (exclusive or borderless)
+/// covering its entire monitor.
+pub fn is_window_fullscreen(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return false;
+        }
+        if hwnd == GetDesktopWindow() || hwnd == GetShellWindow() {
+            return false;
+        }
+        let mut win_rect = RECT::default();
+        if GetWindowRect(hwnd, &mut win_rect).is_err() {
+            return false;
+        }
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if hmon.0.is_null() {
+            return false;
+        }
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return false;
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
+        let client_size = if has_caption {
+            let mut cr = RECT::default();
+            if GetClientRect(hwnd, &mut cr).is_ok() {
+                Some((cr.right - cr.left, cr.bottom - cr.top))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        is_rect_fullscreen(win_rect, mi.rcMonitor, has_caption, client_size)
     }
 }
 
@@ -283,5 +409,66 @@ pub fn inspect_process(pid: u32) -> ForegroundProcess {
             exe_name,
             detected_api,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn borderless_and_exclusive_fullscreen_are_detected() {
+        let mon = rect(0, 0, 2560, 1440);
+        // Borderless fullscreen (no WS_CAPTION)
+        assert!(is_rect_fullscreen(mon, mon, false, None));
+        // Exclusive fullscreen with WS_CAPTION bit still set, client covers monitor
+        assert!(is_rect_fullscreen(mon, mon, true, Some((2560, 1440))));
+        // Borderless fullscreen on secondary monitor to the left
+        let sec = rect(-1920, 0, 0, 1080);
+        assert!(is_rect_fullscreen(sec, sec, false, None));
+    }
+
+    #[test]
+    fn windowed_and_maximized_desktop_windows_are_not_fullscreen() {
+        let mon = rect(0, 0, 2560, 1440);
+        // Regular windowed app
+        assert!(!is_rect_fullscreen(
+            rect(100, 100, 2020, 1180),
+            mon,
+            true,
+            Some((1920, 1080))
+        ));
+        // Maximized window with visible taskbar (48px)
+        assert!(!is_rect_fullscreen(
+            rect(-8, -8, 2568, 1400),
+            mon,
+            true,
+            Some((2560, 1360))
+        ));
+        // Maximized window with auto-hidden taskbar (titlebar shrinks client height)
+        assert!(!is_rect_fullscreen(
+            rect(-8, -8, 2568, 1448),
+            mon,
+            true,
+            Some((2560, 1408))
+        ));
+    }
+
+    #[test]
+    fn non_3d_fullscreen_apps_are_filtered() {
+        assert!(is_non_3d_fullscreen_app("chrome.exe"));
+        assert!(is_non_3d_fullscreen_app("MSEDGE.EXE"));
+        assert!(is_non_3d_fullscreen_app("vlc.exe"));
+        assert!(!is_non_3d_fullscreen_app("Cyberpunk2077.exe"));
+        assert!(!is_non_3d_fullscreen_app("FurMark_GUI.exe"));
     }
 }

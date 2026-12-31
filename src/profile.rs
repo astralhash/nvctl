@@ -226,14 +226,11 @@ pub fn apply_profile(gpu: &GpuController, profile: &Profile) -> Vec<String> {
             }
         }
     }
-    if let Err(e) = gpu.set_fps_limit(profile.fps_limit) {
-        notes.push(format!("FPS limit: {e}"));
-    }
-    if let Err(e) = gpu.set_low_latency_mode(profile.low_latency) {
-        notes.push(format!("Low Latency: {e}"));
+    if let Err(e) = gpu.set_fps_and_low_latency(profile.fps_limit, profile.low_latency) {
+        notes.push(format!("FPS/Low Latency: {e}"));
     }
     if profile.overlay_enabled {
-        if let Err(e) = crate::overlay::spawn_overlay_if_not_running(Some(gpu.gpu_index())) {
+        if let Err(e) = crate::overlay::spawn_overlay_if_not_running(Some(gpu.gpu_index()), true) {
             notes.push(format!("Overlay: {e}"));
         }
     }

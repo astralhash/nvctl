@@ -1,7 +1,8 @@
 use crate::etw::{FrameMetrics, PresentTracer};
 use crate::gpu::GpuController;
 use crate::metrics::{
-    CpuMonitor, ForegroundProcess, inspect_process, is_excluded_process, query_foreground_pid,
+    CpuMonitor, ForegroundProcess, inspect_process, is_excluded_process, is_non_3d_fullscreen_app,
+    is_window_fullscreen, query_foreground_pid, query_foreground_window,
 };
 use crate::tray;
 use anyhow::Result;
@@ -14,15 +15,15 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 use windows::core::PCWSTR;
 
@@ -41,6 +42,8 @@ const GRAPH_H: f32 = 52.0;
 pub struct OverlayHandle {
     hwnd: Arc<AtomicIsize>,
     visible: Arc<AtomicBool>,
+    waiting_for_3d: Arc<AtomicBool>,
+    scale_bits: Arc<AtomicU32>,
 }
 
 impl OverlayHandle {
@@ -48,6 +51,8 @@ impl OverlayHandle {
         Self {
             hwnd: Arc::new(AtomicIsize::new(0)),
             visible: Arc::new(AtomicBool::new(false)),
+            waiting_for_3d: Arc::new(AtomicBool::new(false)),
+            scale_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
         }
     }
 
@@ -55,23 +60,40 @@ impl OverlayHandle {
         self.visible.load(Ordering::Relaxed)
     }
 
+    pub fn is_waiting_for_3d(&self) -> bool {
+        self.waiting_for_3d.load(Ordering::Relaxed)
+    }
+
+    fn set_scale_factor(&self, scale: f32) {
+        let s = if scale.is_finite() && scale > 0.25 {
+            scale
+        } else {
+            1.0
+        };
+        self.scale_bits.store(s.to_bits(), Ordering::Relaxed);
+    }
+
+    fn physical_bounds(&self) -> (i32, i32, i32, i32) {
+        let scale = f32::from_bits(self.scale_bits.load(Ordering::Relaxed));
+        let x = (16.0 * scale).round() as i32;
+        let y = (16.0 * scale).round() as i32;
+        let w = (OVERLAY_W * scale).round() as i32;
+        let h = (OVERLAY_H * scale).round() as i32;
+        (x, y, w, h)
+    }
+
     pub fn set_visible(&self, show: bool) {
+        // Any explicit show/hide (hotkey, tray click, or 3D trigger) exits deferred startup mode.
+        self.waiting_for_3d.store(false, Ordering::SeqCst);
         self.visible.store(show, Ordering::SeqCst);
         let raw = self.hwnd.load(Ordering::SeqCst);
         if raw != 0 {
             let hwnd = HWND(raw as *mut _);
+            let (x, y, w, h) = self.physical_bounds();
             unsafe {
                 if show {
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                    let _ = SetWindowPos(
-                        hwnd,
-                        Some(HWND_TOPMOST),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
+                    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
                 } else {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
@@ -84,8 +106,9 @@ impl OverlayHandle {
         self.set_visible(next);
     }
 
-    /// Re-asserts HWND_TOPMOST and top-left anchor `(16, 16)` without activating or stealing focus.
-    /// Recovers the overlay if a game switches windowed/fullscreen or changes display resolution.
+    /// Re-asserts HWND_TOPMOST, top-left anchor `(16, 16)`, and exact overlay size without
+    /// activating or stealing focus. Recovers the overlay if a game switches windowed/fullscreen
+    /// or if the window was initially created hidden (`show: false`).
     pub fn reassert_topmost(&self) {
         if !self.visible.load(Ordering::Relaxed) {
             return;
@@ -93,16 +116,9 @@ impl OverlayHandle {
         let raw = self.hwnd.load(Ordering::Relaxed);
         if raw != 0 {
             let hwnd = HWND(raw as *mut _);
+            let (x, y, w, h) = self.physical_bounds();
             unsafe {
-                let _ = SetWindowPos(
-                    hwnd,
-                    Some(HWND_TOPMOST),
-                    16,
-                    16,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOACTIVATE,
-                );
+                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
             }
         }
     }
@@ -348,15 +364,18 @@ impl OverlayView {
         gpu: Arc<Mutex<GpuController>>,
         handle: OverlayHandle,
         singleton: OverlaySingletonGuard,
+        wait_for_3d: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         // Make this window click-through, topmost, non-activating, and hidden from Alt-Tab
+        handle.set_scale_factor(window.scale_factor());
         if let Ok(wh) = window.window_handle() {
             if let RawWindowHandle::Win32(win32) = wh.as_raw() {
                 let raw = win32.hwnd.get();
                 handle.hwnd.store(raw, Ordering::SeqCst);
                 let hwnd = HWND(raw as *mut _);
+                let (x, y, w, h) = handle.physical_bounds();
                 unsafe {
                     let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
                     let new_ex = ex
@@ -365,19 +384,15 @@ impl OverlayView {
                         | (WS_EX_NOACTIVATE.0 as isize)
                         | (WS_EX_TOOLWINDOW.0 as isize);
                     let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
-                    let _ = SetWindowPos(
-                        hwnd,
-                        Some(HWND_TOPMOST),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
+                    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
+                    if wait_for_3d {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
                 }
             }
         }
-        handle.visible.store(true, Ordering::SeqCst);
+        handle.visible.store(!wait_for_3d, Ordering::SeqCst);
+        handle.waiting_for_3d.store(wait_for_3d, Ordering::SeqCst);
 
         // Start zero-injection ETW PresentMon frame tracer (requires Admin)
         let (tracer, etw_err) = match PresentTracer::start() {
@@ -412,9 +427,57 @@ impl OverlayView {
                     .timer(Duration::from_millis(250))
                     .await;
 
-                // Pause polling while hidden via hotkey
+                // Pause telemetry polling while hidden; if deferred on startup, watch for
+                // the first fullscreen 3D app and auto-show once detected.
                 if !handle_bg.is_visible() {
-                    continue;
+                    if !handle_bg.is_waiting_for_3d() {
+                        continue;
+                    }
+                    let tracer_c = tracer_bg.clone();
+                    let fg_c = last_fg.clone();
+                    let seen_pid_c = last_seen_pid.clone();
+                    let handle_c = handle_bg.clone();
+
+                    let triggered = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let Some((pid, hwnd)) = query_foreground_window() else {
+                                return false;
+                            };
+                            if pid == my_pid || !is_window_fullscreen(hwnd) {
+                                return false;
+                            }
+                            let info = inspect_process(pid);
+                            if is_excluded_process(&info.exe_name)
+                                || is_non_3d_fullscreen_app(&info.exe_name)
+                            {
+                                return false;
+                            }
+                            let prev = seen_pid_c.swap(pid, Ordering::Relaxed);
+                            if prev != pid {
+                                if let Some(tr) = &tracer_c {
+                                    tr.set_target_pid(pid);
+                                }
+                            }
+                            let etw_active = tracer_c.as_ref().is_some_and(|tr| {
+                                let snap = tr.snapshot();
+                                snap.displayed_fps >= 1.0 || !snap.api_hint.is_empty()
+                            });
+                            if !info.detected_api.is_empty() || etw_active {
+                                if let Ok(mut prev_fg) = fg_c.lock() {
+                                    *prev_fg = info;
+                                }
+                                handle_c.set_visible(true);
+                                handle_c.reassert_topmost();
+                                return true;
+                            }
+                            false
+                        })
+                        .await;
+
+                    if !triggered {
+                        continue;
+                    }
                 }
                 ticks = ticks.wrapping_add(1);
                 let periodic_reassert = ticks % 8 == 0; // every ~2 seconds
@@ -906,12 +969,14 @@ impl Render for OverlayView {
 pub fn open_overlay_window(
     gpu: Arc<Mutex<GpuController>>,
     handle: OverlayHandle,
+    wait_for_3d: bool,
     cx: &mut App,
 ) -> bool {
     let Some(singleton) = OverlaySingletonGuard::try_acquire() else {
         return false;
     };
-    handle.visible.store(true, Ordering::SeqCst);
+    handle.visible.store(!wait_for_3d, Ordering::SeqCst);
+    handle.waiting_for_3d.store(wait_for_3d, Ordering::SeqCst);
     let bounds = Bounds::new(
         point(px(16.0), px(16.0)),
         size(px(OVERLAY_W), px(OVERLAY_H)),
@@ -921,22 +986,26 @@ pub fn open_overlay_window(
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: None,
             focus: false,
-            show: true,
+            show: !wait_for_3d,
             kind: WindowKind::PopUp,
             is_movable: false,
             is_resizable: false,
             window_background: WindowBackgroundAppearance::Transparent,
             ..Default::default()
         },
-        move |window, cx| cx.new(|cx| OverlayView::new(gpu, handle, singleton, window, cx)),
+        move |window, cx| {
+            cx.new(|cx| OverlayView::new(gpu, handle, singleton, wait_for_3d, window, cx))
+        },
     )
     .detach();
     true
 }
 
 /// Spawns the standalone `nvctl overlay` process if one is not already running.
+/// When `wait_for_3d` is true, the overlay starts hidden on the desktop and automatically
+/// shows itself when the first fullscreen 3D application starts.
 /// Returns `Ok(true)` if a new overlay process was spawned, or `Ok(false)` if one is already running.
-pub fn spawn_overlay_if_not_running(gpu_index: Option<u32>) -> Result<bool> {
+pub fn spawn_overlay_if_not_running(gpu_index: Option<u32>, wait_for_3d: bool) -> Result<bool> {
     if OverlaySingletonGuard::is_running() {
         return Ok(false);
     }
@@ -950,13 +1019,16 @@ pub fn spawn_overlay_if_not_running(gpu_index: Option<u32>) -> Result<bool> {
             cmd.arg("--gpu").arg(idx.to_string());
         }
     }
-    cmd.arg("overlay")
-        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+    cmd.arg("overlay");
+    if wait_for_3d {
+        cmd.arg("--wait-for-3d");
+    }
+    cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
         .spawn()?;
     Ok(true)
 }
 
-pub fn run_standalone_overlay(gpu_index: u32) -> Result<()> {
+pub fn run_standalone_overlay(gpu_index: u32, wait_for_3d: bool) -> Result<()> {
     // Fail fast before initializing GPUI if another overlay is already active
     let Some(singleton) = OverlaySingletonGuard::try_acquire() else {
         eprintln!("nvctl overlay is already running (press Ctrl+Shift+O to toggle it).");
@@ -968,7 +1040,7 @@ pub fn run_standalone_overlay(gpu_index: u32) -> Result<()> {
     let handle = OverlayHandle::new();
 
     gpui_platform::application().run(move |cx: &mut App| {
-        let _ = open_overlay_window(gpu.clone(), handle.clone(), cx);
+        let _ = open_overlay_window(gpu.clone(), handle.clone(), wait_for_3d, cx);
     });
     Ok(())
 }

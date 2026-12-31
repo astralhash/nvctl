@@ -97,7 +97,9 @@ fn main() -> Result<()> {
 
     match args.command {
         None | Some(Command::Gui) => ui::run_gui(args.gpu),
-        Some(Command::Overlay) => overlay::run_standalone_overlay(args.gpu),
+        Some(Command::Overlay { wait_for_3d }) => {
+            overlay::run_standalone_overlay(args.gpu, wait_for_3d)
+        }
         Some(cmd) => cli::run_cli(args.gpu, cmd),
     }
 }

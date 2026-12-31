@@ -190,11 +190,15 @@ struct NvCtlView {
 }
 
 impl NvCtlView {
-    fn new(gpu: Arc<Mutex<GpuController>>, cx: &mut Context<Self>) -> Self {
+    fn new(
+        gpu: Arc<Mutex<GpuController>>,
+        startup_enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut snap = gpu
             .lock()
             .unwrap()
-            .snapshot()
+            .snapshot_fast()
             .expect("Failed to read initial GPU state");
 
         if let Some(c) = snap.firmware_curve {
@@ -244,7 +248,9 @@ impl NvCtlView {
         let mut initial_status =
             "Ready. Drag sliders or click numeric fields to type exact OC/voltage/power values."
                 .to_string();
-        let mut initial_err = false;
+        let initial_err = false;
+        let mut deferred_apply_profile: Option<Profile> = None;
+        let mut deferred_read_drs = false;
 
         // Check if a previous FurMark auto-tune session hard-crashed/rebooted the system
         if let Some((safe_c, safe_m, safe_vb, safe_cap, msg)) =
@@ -255,7 +261,7 @@ impl NvCtlView {
                 let _ = g.set_mem_offset(safe_m);
                 let _ = g.set_core_voltage_boost_pct(safe_vb);
                 let _ = g.set_max_core_clock(safe_cap);
-                if let Ok(refreshed) = g.snapshot() {
+                if let Ok(refreshed) = g.snapshot_fast() {
                     snap = refreshed;
                 }
             }
@@ -265,6 +271,7 @@ impl NvCtlView {
             max_core_clock_mhz = safe_cap;
             active_max_core_clock_mhz = safe_cap;
             initial_status = msg;
+            deferred_read_drs = true;
 
             let recovered_profile = Profile {
                 core_offset_mhz: core_offset,
@@ -318,25 +325,13 @@ impl NvCtlView {
             };
             fps_limit = saved.fps_limit;
             low_latency = saved.low_latency;
+            snap.fps_limit = fps_limit;
+            snap.low_latency = low_latency;
 
             if snap.is_admin {
-                let errs = {
-                    let g = gpu.lock().unwrap();
-                    let errs = profile::apply_profile(&g, &saved);
-                    if let Ok(refreshed) = g.snapshot() {
-                        snap = refreshed;
-                    }
-                    errs
-                };
-                if !errs.iter().any(|e| e.starts_with("Max clock cap:")) {
-                    active_max_core_clock_mhz = max_core_clock_mhz;
-                }
-                if errs.is_empty() {
-                    initial_status = "Loaded & applied saved profile.".to_string();
-                } else {
-                    initial_status = format!("Loaded saved profile with warnings: {}", errs.join(" | "));
-                    initial_err = true;
-                }
+                active_max_core_clock_mhz = max_core_clock_mhz;
+                initial_status = "Loaded saved profile.".to_string();
+                deferred_apply_profile = Some(saved);
             } else {
                 // Non-admin launch: still restore all saved UI values (including max clock cap)
                 // and avoid spamming permission errors if settings are already active via startup task.
@@ -352,6 +347,74 @@ impl NvCtlView {
                     initial_status = "Loaded saved profile.".to_string();
                 }
             }
+        } else {
+            deferred_read_drs = true;
+        }
+
+        // Run slow DRS reads / startup profile apply off the UI thread so the first frame paints immediately.
+        if let Some(saved) = deferred_apply_profile {
+            let gpu_init = gpu.clone();
+            cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let g = gpu_init.lock().ok()?;
+                        let errs = profile::apply_profile(&g, &saved);
+                        let refreshed = g.snapshot_fast().ok();
+                        let overlay_running = OverlaySingletonGuard::is_running();
+                        Some((errs, refreshed, saved.fps_limit, saved.low_latency, saved.max_core_clock_mhz, overlay_running))
+                    })
+                    .await;
+                if let Some((errs, refreshed, saved_fps, saved_ll, saved_cap, overlay_running)) = res
+                {
+                    let _ = this.update(cx, |view, cx| {
+                        if let Some(mut s) = refreshed {
+                            s.fps_limit = saved_fps;
+                            s.low_latency = saved_ll;
+                            view.snap = s;
+                        }
+                        if errs.iter().any(|e| e.starts_with("Max clock cap:")) {
+                            view.active_max_core_clock_mhz = 0;
+                        } else {
+                            view.active_max_core_clock_mhz = saved_cap.min(3500);
+                        }
+                        view.overlay_running = overlay_running;
+                        if errs.is_empty() {
+                            view.status_msg = "Loaded & applied saved profile.".to_string();
+                            view.status_is_err = false;
+                        } else {
+                            view.status_msg =
+                                format!("Loaded saved profile with warnings: {}", errs.join(" | "));
+                            view.status_is_err = true;
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        } else if deferred_read_drs {
+            let gpu_init = gpu.clone();
+            cx.spawn(async move |this, cx| {
+                let drs = cx
+                    .background_executor()
+                    .spawn(async move {
+                        gpu_init
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.read_fps_and_low_latency().ok())
+                    })
+                    .await;
+                if let Some((fps, ll)) = drs {
+                    let _ = this.update(cx, |view, cx| {
+                        view.fps_limit = fps;
+                        view.low_latency = ll;
+                        view.snap.fps_limit = fps;
+                        view.snap.low_latency = ll;
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
         }
 
         let initial_core = core_offset;
@@ -472,7 +535,7 @@ impl NvCtlView {
             plot_bounds: Rc::new(Cell::new(Bounds::default())),
             fps_limit,
             low_latency,
-            startup_enabled: startup::is_enabled(),
+            startup_enabled,
             overlay_running: OverlaySingletonGuard::is_running(),
             overlay_fps: 0.0,
             overlay_exe: String::new(),
@@ -545,7 +608,11 @@ impl NvCtlView {
     fn set_ok(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
         self.status_msg = msg.into();
         self.status_is_err = false;
-        if let Ok(s) = self.gpu.lock().unwrap().snapshot() {
+        let prev_fps = self.snap.fps_limit;
+        let prev_ll = self.snap.low_latency;
+        if let Ok(mut s) = self.gpu.lock().unwrap().snapshot_fast() {
+            s.fps_limit = prev_fps;
+            s.low_latency = prev_ll;
             self.snap = s;
         }
         cx.notify();
@@ -1206,20 +1273,19 @@ impl NvCtlView {
     }
 
     fn apply_fps(&mut self, cx: &mut Context<Self>) {
-        let (fps_res, ll_res) = {
+        let res = {
             let gpu = self.gpu.lock().unwrap();
-            (
-                gpu.set_fps_limit(self.fps_limit),
-                gpu.set_low_latency_mode(self.low_latency),
-            )
+            gpu.set_fps_and_low_latency(self.fps_limit, self.low_latency)
         };
         let fps_txt = if self.fps_limit == 0 {
             "Off".to_string()
         } else {
             format!("{} FPS", self.fps_limit)
         };
-        match (fps_res, ll_res) {
-            (Ok(()), Ok(())) => {
+        match res {
+            Ok(()) => {
+                self.snap.fps_limit = self.fps_limit;
+                self.snap.low_latency = self.low_latency;
                 let suffix = self.autosave_default_profile().unwrap_or_default();
                 self.set_ok(
                     format!(
@@ -1229,14 +1295,7 @@ impl NvCtlView {
                     cx,
                 );
             }
-            (Ok(()), Err(e)) => {
-                let suffix = self.autosave_default_profile().unwrap_or_default();
-                self.set_ok(
-                    format!("Applied FPS cap ({fps_txt}), Low Latency skipped: {e}{suffix}"),
-                    cx,
-                );
-            }
-            (Err(e), _) => self.set_err(format!("FPS limiter error: {e}"), cx),
+            Err(e) => self.set_err(format!("FPS limiter error: {e}"), cx),
         }
     }
 
@@ -1254,7 +1313,7 @@ impl NvCtlView {
             }
         } else {
             let gpu_index = self.gpu.lock().unwrap().gpu_index();
-            match overlay::spawn_overlay_if_not_running(Some(gpu_index)) {
+            match overlay::spawn_overlay_if_not_running(Some(gpu_index), false) {
                 Ok(_) => {
                     self.overlay_running = true;
                     let suffix = self.autosave_default_profile().unwrap_or_default();
@@ -1393,6 +1452,10 @@ impl NvCtlView {
                 let errs = profile::apply_profile(&self.gpu.lock().unwrap(), &p);
                 if !errs.iter().any(|e| e.starts_with("Max clock cap:")) {
                     self.active_max_core_clock_mhz = self.max_core_clock_mhz;
+                }
+                if !errs.iter().any(|e| e.starts_with("FPS/Low Latency:")) {
+                    self.snap.fps_limit = self.fps_limit;
+                    self.snap.low_latency = self.low_latency;
                 }
                 if p.overlay_enabled {
                     self.overlay_running = true;
@@ -4065,7 +4128,11 @@ impl Render for NvCtlView {
 }
 
 pub fn run_gui(gpu_index: u32) -> Result<()> {
+    // Query the Windows Scheduled Task status on a worker thread in parallel with NVML/NVAPI init
+    // so `schtasks.exe` (~33 ms) adds zero startup latency.
+    let startup_probe = std::thread::spawn(startup::is_enabled);
     let gpu = Arc::new(Mutex::new(GpuController::open(gpu_index)?));
+    let startup_enabled = startup_probe.join().unwrap_or(false);
 
     gpui_platform::application().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(920.0), px(860.0)), cx);
@@ -4085,7 +4152,7 @@ pub fn run_gui(gpu_index: u32) -> Result<()> {
                         icon::apply_window_icon(HWND(h.hwnd.get() as *mut c_void));
                     }
                 }
-                cx.new(|cx| NvCtlView::new(gpu_for_win, cx))
+                cx.new(|cx| NvCtlView::new(gpu_for_win, startup_enabled, cx))
             },
         )
         .detach();
