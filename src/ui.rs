@@ -150,6 +150,7 @@ struct NvCtlView {
     vf_plot_bounds: Rc<Cell<Bounds<Pixels>>>,
     vf_history: VecDeque<(u32, u32)>,
     show_vf_trail: bool,
+    show_tuning_guide: bool,
     focused_input: Option<OcField>,
     input_buffers: [String; 5],
 
@@ -662,6 +663,7 @@ impl NvCtlView {
             vf_plot_bounds: Rc::new(Cell::new(Bounds::default())),
             vf_history,
             show_vf_trail: false,
+            show_tuning_guide: false,
             focused_input: None,
             input_buffers: [
                 initial_core.to_string(),
@@ -3426,16 +3428,12 @@ impl Render for NvCtlView {
             PerfCapSeverity::Neutral => (TEXT_MUTED, BG_ELEVATED, BORDER),
         };
 
-        let perfcap_hint_box = div()
+        let perfcap_hint_row = div()
             .flex()
             .items_center()
+            .w_full()
+            .min_w_0()
             .gap(px(8.0))
-            .px(px(10.0))
-            .py(px(6.0))
-            .rounded(px(6.0))
-            .bg(rgb(BG_WINDOW))
-            .border_1()
-            .border_color(rgb(BORDER))
             .child(
                 div()
                     .flex_shrink_0()
@@ -3552,19 +3550,12 @@ impl Render for NvCtlView {
                 )
             };
 
-        let tuning_hint_box = div()
+        let tuning_hint_row = div()
             .flex()
             .items_center()
             .w_full()
             .min_w_0()
-            .min_h(px(40.0))
             .gap(px(8.0))
-            .px(px(8.0))
-            .py(px(6.0))
-            .rounded(px(6.0))
-            .bg(rgb(BG_WINDOW))
-            .border_1()
-            .border_color(rgb(BORDER))
             .child(
                 div()
                     .flex_shrink_0()
@@ -3587,6 +3578,44 @@ impl Render for NvCtlView {
                     .child(mode_explain),
             );
 
+        let tuning_guide_box = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(px(6.0))
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(6.0))
+            .bg(rgb(BG_WINDOW))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(tuning_hint_row)
+            .child(div().w_full().h(px(1.0)).bg(rgb(BORDER)))
+            .child(perfcap_hint_row);
+
+        let show_tuning_guide = self.show_tuning_guide;
+        let tuning_guide_link = div()
+            .id("tuning-guide-toggle")
+            .text_xs()
+            .text_color(rgb(if show_tuning_guide {
+                ACCENT_TEXT
+            } else {
+                TEXT_MUTED
+            }))
+            .underline()
+            .cursor_pointer()
+            .hover(|s| s.text_color(rgb(ACCENT_TEXT)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.show_tuning_guide = !this.show_tuning_guide;
+                cx.notify();
+            }))
+            .child(if show_tuning_guide {
+                "Tuning guide ▾"
+            } else {
+                "Tuning guide ▸"
+            });
+
         // --- Card 1: Overclocking, Voltage & Auto-Tune ---
         let oc_card = div()
             .flex()
@@ -3604,10 +3633,17 @@ impl Render for NvCtlView {
                     .justify_between()
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .child("Overclocking, Voltage & Power Limit"),
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .child("Overclocking, Voltage & Power Limit"),
+                            )
+                            .child(tuning_guide_link),
                     )
                     .child(
                         div()
@@ -3629,6 +3665,7 @@ impl Render for NvCtlView {
                             )),
                     ),
             )
+            .when(show_tuning_guide, |el| el.child(tuning_guide_box))
             .child(self.render_oc_slider_row(
                 OcField::Core,
                 "Core Offset",
@@ -3664,8 +3701,6 @@ impl Render for NvCtlView {
                 self.active_max_core_clock_mhz as i32,
                 cx,
             ))
-            .child(tuning_hint_box)
-            .child(perfcap_hint_box)
             .child(self.render_vf_curve_grid(cx))
             // FurMark Auto-Tune strip
             .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(rgb(BORDER)))
