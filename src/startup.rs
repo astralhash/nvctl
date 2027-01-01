@@ -29,7 +29,7 @@ fn xml_escape(s: &str) -> String {
 pub fn enable(profile_name: &str) -> Result<String> {
     let exe = std::env::current_exe().context("Could not determine nvctl executable path")?;
     let exe_str = exe.to_string_lossy();
-    let args = format!("profile apply {profile_name}");
+    let args = format!("profile apply {profile_name} --startup");
 
     let xml = format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
@@ -62,7 +62,7 @@ pub fn enable(profile_name: &str) -> Result<String> {
     <AllowStartOnDemand>true</AllowStartOnDemand>
     <Enabled>true</Enabled>
     <Hidden>false</Hidden>
-    <ExecutionTimeLimit>PT1M</ExecutionTimeLimit>
+    <ExecutionTimeLimit>PT2M</ExecutionTimeLimit>
     <Priority>7</Priority>
   </Settings>
   <Actions Context="Author">
@@ -103,8 +103,9 @@ pub fn enable(profile_name: &str) -> Result<String> {
     let _ = fs::remove_file(&tmp_xml);
 
     if out.status.success() {
+        let _ = crate::fallback::clear_fallback();
         Ok(format!(
-            "Scheduled task '{TASK_NAME}' enabled (logon + wake-from-sleep, elevated)."
+            "Scheduled task '{TASK_NAME}' enabled (logon + wake-from-sleep, elevated, auto-fallback protected)."
         ))
     } else {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();

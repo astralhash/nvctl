@@ -187,10 +187,6 @@ pub fn query_foreground_window() -> Option<(u32, HWND)> {
     }
 }
 
-pub fn query_foreground_pid() -> Option<u32> {
-    query_foreground_window().map(|(pid, _)| pid)
-}
-
 fn is_rect_fullscreen(
     win_rect: RECT,
     mon_rect: RECT,

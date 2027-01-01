@@ -1,4 +1,5 @@
 use crate::autotune::{self, AutoTuneConfig, AutoTuneEvent, AutoTuneTarget};
+use crate::fallback::{self, GuardDecision};
 use crate::gpu::GpuController;
 use crate::nvapi::{FanCurvePoint, FanMode, LowLatencyMode};
 use crate::profile::{self, Profile, SavedFanMode};
@@ -158,6 +159,12 @@ pub enum ProfileAction {
     Apply {
         #[arg(default_value = "default")]
         name: String,
+        /// Startup auto-apply mode (runs post-apply GPU stability verification)
+        #[arg(long)]
+        startup: bool,
+        /// Bypass active auto-fallback protection and apply performance settings anyway
+        #[arg(long)]
+        force: bool,
     },
     /// Print a saved profile
     Show {
@@ -337,6 +344,7 @@ pub fn run_cli(gpu_index: u32, cmd: Command) -> Result<()> {
                 if snap.telemetry.power_limit.default_w > 0 {
                     gpu.set_power_limit_w(snap.telemetry.power_limit.default_w)?;
                 }
+                let _ = fallback::clear_fallback();
                 println!("Reset core offset, memory offset, voltage boost, clock cap, and power limit to defaults.");
                 return Ok(());
             }
@@ -555,9 +563,14 @@ pub fn run_cli(gpu_index: u32, cmd: Command) -> Result<()> {
                     overlay_enabled: crate::overlay::OverlaySingletonGuard::is_running(),
                 };
                 let path = profile::save_profile(&name, &p)?;
+                let _ = fallback::clear_fallback();
                 println!("Saved profile '{}' to {}", name, path.display());
             }
-            ProfileAction::Apply { name } => {
+            ProfileAction::Apply {
+                name,
+                startup: is_startup,
+                force,
+            } => {
                 let p = match profile::load_profile(&name) {
                     Ok(p) => p,
                     Err(e) => {
@@ -565,12 +578,82 @@ pub fn run_cli(gpu_index: u32, cmd: Command) -> Result<()> {
                         return Err(e);
                     }
                 };
+                let default_w = gpu
+                    .snapshot_fast()
+                    .map(|s| s.telemetry.power_limit.default_w)
+                    .unwrap_or(0);
+                let has_perf = p.has_performance_overrides(default_w);
+
+                if force {
+                    let _ = fallback::clear_fallback();
+                } else if has_perf {
+                    match fallback::check_before_apply() {
+                        GuardDecision::Fallback {
+                            reason,
+                            already_active,
+                            tripped_summary,
+                        } => {
+                            if !already_active {
+                                let _ = fallback::trip_fallback(&name, &p, default_w, reason.clone());
+                            }
+                            let safe = p.with_stock_performance(default_w);
+                            let _ = profile::apply_profile(&gpu, &safe);
+                            let summary = tripped_summary
+                                .unwrap_or_else(|| fallback::format_perf_summary(&p, default_w));
+                            let msg = format!(
+                                "Auto-fallback active for '{}' (skipped {}): {}. Reverted performance settings to stock. Use '--force' or apply safer settings to re-enable.",
+                                name, summary, reason
+                            );
+                            profile::write_apply_log(&format!("FALLBACK: {msg}"));
+                            println!("{msg}");
+                            return Ok(());
+                        }
+                        GuardDecision::BypassShiftHeld => {
+                            let safe = p.with_stock_performance(default_w);
+                            let _ = profile::apply_profile(&gpu, &safe);
+                            let msg = format!(
+                                "Shift key held: bypassed performance settings for '{}' and kept stock clocks.",
+                                name
+                            );
+                            profile::write_apply_log(&format!("BYPASS: {msg}"));
+                            println!("{msg}");
+                            return Ok(());
+                        }
+                        GuardDecision::Proceed => {
+                            let _ = fallback::arm_before_apply(&name, &p, default_w);
+                        }
+                    }
+                }
+
                 let mut errs = profile::apply_profile(&gpu, &p);
                 if !errs.is_empty() {
                     // Retry once after a short delay in case the driver was still initializing on boot/wake
                     std::thread::sleep(Duration::from_secs(2));
                     errs = profile::apply_profile(&gpu, &p);
                 }
+
+                if !force && has_perf {
+                    let _ = fallback::mark_apply_finished();
+                    if is_startup {
+                        if let Err(reason) = fallback::verify_stability_blocking(
+                            &gpu,
+                            fallback::STABILITY_WINDOW_SECS,
+                        ) {
+                            let safe = p.with_stock_performance(default_w);
+                            let _ = profile::apply_profile(&gpu, &safe);
+                            let _ = fallback::trip_fallback(&name, &p, default_w, reason.clone());
+                            let msg = format!(
+                                "Auto-fallback triggered for '{}': {}. Reverted performance settings to stock.",
+                                name, reason
+                            );
+                            profile::write_apply_log(&format!("FALLBACK: {msg}"));
+                            println!("{msg}");
+                            return Ok(());
+                        }
+                    }
+                    let _ = fallback::confirm_stable();
+                }
+
                 if errs.is_empty() {
                     println!("Applied profile '{}'.", name);
                 } else {
@@ -603,6 +686,24 @@ pub fn run_cli(gpu_index: u32, cmd: Command) -> Result<()> {
                         "disabled"
                     }
                 );
+                if let Some(st) = fallback::load_state() {
+                    if st.fallback_active {
+                        let reason = st
+                            .fallback_reason
+                            .as_deref()
+                            .unwrap_or("previous crash or reboot");
+                        let summary = st
+                            .tripped_summary
+                            .as_deref()
+                            .unwrap_or("saved performance settings");
+                        println!(
+                            "Auto-fallback: ACTIVE (skipped {} — {}). Apply safer settings or run 'nvctl oc --reset' to clear.",
+                            summary, reason
+                        );
+                    } else {
+                        println!("Auto-fallback: armed (no crash/reboot loop detected)");
+                    }
+                }
             }
         },
     }

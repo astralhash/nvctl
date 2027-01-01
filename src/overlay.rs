@@ -2,7 +2,7 @@ use crate::etw::{FrameMetrics, PresentTracer};
 use crate::gpu::GpuController;
 use crate::metrics::{
     CpuMonitor, ForegroundProcess, inspect_process, is_excluded_process, is_non_3d_fullscreen_app,
-    is_window_fullscreen, query_foreground_pid, query_foreground_window,
+    is_window_fullscreen, query_foreground_window,
 };
 use crate::nvml::{PerfCapSeverity, interpret_perf_cap};
 use crate::profile::{self, OverlayPosition, OverlaySettings};
@@ -24,11 +24,13 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, POINT, RECT,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    GW_HWNDPREV, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOPMOST, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
@@ -71,6 +73,86 @@ fn primary_monitor_rect() -> RECT {
     }
 }
 
+fn monitor_rect_for_window(hwnd: HWND) -> Option<RECT> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if hmon.0.is_null() {
+            return None;
+        }
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            Some(mi.rcMonitor)
+        } else {
+            None
+        }
+    }
+}
+
+/// Returns true if `candidate` currently sits higher in Z-order than `reference`.
+fn is_window_above(candidate: HWND, reference: HWND) -> bool {
+    if candidate.0.is_null() || reference.0.is_null() || candidate == reference {
+        return false;
+    }
+    unsafe {
+        let mut cur = reference;
+        for _ in 0..64 {
+            match GetWindow(cur, GW_HWNDPREV) {
+                Ok(prev) if !prev.0.is_null() => {
+                    if prev == candidate {
+                        return true;
+                    }
+                    cur = prev;
+                }
+                _ => break,
+            }
+        }
+    }
+    false
+}
+
+/// Re-asserts `HWND_TOPMOST` on `overlay_hwnd` without activating it or stealing focus.
+/// When `allow_retop_toggle` is true and `fg_hwnd` still sits above the overlay (which can
+/// happen in Windows 10/11 FSO/borderless fullscreen when `WS_EX_TOPMOST` is already set),
+/// performs a non-activating `HWND_NOTOPMOST` -> `HWND_TOPMOST` Z-order bump.
+fn assert_overlay_topmost(
+    overlay_hwnd: HWND,
+    fg_hwnd: Option<HWND>,
+    bounds: Option<(i32, i32, i32, i32)>,
+    allow_retop_toggle: bool,
+) {
+    unsafe {
+        let base_flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        if let Some((x, y, w, h)) = bounds {
+            let _ = SetWindowPos(overlay_hwnd, Some(HWND_TOPMOST), x, y, w, h, base_flags);
+        } else {
+            let _ = SetWindowPos(
+                overlay_hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                base_flags | SWP_NOMOVE | SWP_NOSIZE,
+            );
+        }
+
+        if allow_retop_toggle
+            && let Some(fg) = fg_hwnd
+            && is_window_above(fg, overlay_hwnd)
+        {
+            let z_flags = base_flags | SWP_NOMOVE | SWP_NOSIZE;
+            let _ = SetWindowPos(overlay_hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, z_flags);
+            let _ = SetWindowPos(overlay_hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, z_flags);
+        }
+    }
+}
+
 fn compute_physical_bounds(settings: OverlaySettings, scale: f32, mon: RECT) -> (i32, i32, i32, i32) {
     let mon_w = (mon.right - mon.left).max(640);
     let mon_h = (mon.bottom - mon.top).max(480);
@@ -109,6 +191,8 @@ pub struct OverlayHandle {
     waiting_for_3d: Arc<AtomicBool>,
     scale_bits: Arc<AtomicU32>,
     settings: Arc<Mutex<OverlaySettings>>,
+    target_monitor: Arc<Mutex<Option<RECT>>>,
+    last_bounds: Arc<Mutex<Option<(i32, i32, i32, i32)>>>,
 }
 
 impl OverlayHandle {
@@ -119,6 +203,8 @@ impl OverlayHandle {
             waiting_for_3d: Arc::new(AtomicBool::new(false)),
             scale_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             settings: Arc::new(Mutex::new(profile::load_overlay_settings())),
+            target_monitor: Arc::new(Mutex::new(None)),
+            last_bounds: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -137,10 +223,12 @@ impl OverlayHandle {
         let raw = self.hwnd.load(Ordering::SeqCst);
         if raw != 0 {
             let hwnd = HWND(raw as *mut _);
-            let (x, y, w, h) = self.physical_bounds();
-            unsafe {
-                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
+            let bounds = self.physical_bounds();
+            if let Ok(mut last) = self.last_bounds.lock() {
+                *last = Some(bounds);
             }
+            let fg_hwnd = query_foreground_window().map(|(_, h)| h);
+            assert_overlay_topmost(hwnd, fg_hwnd, Some(bounds), true);
         }
     }
 
@@ -161,9 +249,21 @@ impl OverlayHandle {
         self.scale_bits.store(s.to_bits(), Ordering::Relaxed);
     }
 
+    fn set_target_monitor(&self, mon: Option<RECT>) {
+        if let Ok(mut tm) = self.target_monitor.lock() {
+            *tm = mon;
+        }
+    }
+
     fn physical_bounds(&self) -> (i32, i32, i32, i32) {
         let scale = f32::from_bits(self.scale_bits.load(Ordering::Relaxed));
-        compute_physical_bounds(self.settings(), scale, primary_monitor_rect())
+        let mon = self
+            .target_monitor
+            .lock()
+            .ok()
+            .and_then(|m| *m)
+            .unwrap_or_else(primary_monitor_rect);
+        compute_physical_bounds(self.settings(), scale, mon)
     }
 
     pub fn set_visible(&self, show: bool) {
@@ -173,11 +273,22 @@ impl OverlayHandle {
         let raw = self.hwnd.load(Ordering::SeqCst);
         if raw != 0 {
             let hwnd = HWND(raw as *mut _);
-            let (x, y, w, h) = self.physical_bounds();
             unsafe {
                 if show {
+                    let fg_hwnd = query_foreground_window().and_then(|(_, h)| {
+                        if h != hwnd { Some(h) } else { None }
+                    });
+                    if let Some(fg) = fg_hwnd {
+                        if is_window_fullscreen(fg) {
+                            self.set_target_monitor(monitor_rect_for_window(fg));
+                        }
+                    }
+                    let bounds = self.physical_bounds();
+                    if let Ok(mut last) = self.last_bounds.lock() {
+                        *last = Some(bounds);
+                    }
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
+                    assert_overlay_topmost(hwnd, fg_hwnd, Some(bounds), true);
                 } else {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
@@ -190,20 +301,40 @@ impl OverlayHandle {
         self.set_visible(next);
     }
 
-    /// Re-asserts HWND_TOPMOST, top-left anchor `(16, 16)`, and exact overlay size without
-    /// activating or stealing focus. Recovers the overlay if a game switches windowed/fullscreen
-    /// or if the window was initially created hidden (`show: false`).
-    pub fn reassert_topmost(&self) {
+    /// Re-asserts HWND_TOPMOST and keeps the overlay aligned to the active monitor/resolution
+    /// without activating or stealing focus. Only resizes/moves when bounds actually change,
+    /// and recovers Z-order if a fullscreen game window moved above the overlay.
+    pub fn reassert_topmost_for(&self, fg_hwnd: Option<HWND>, force_z: bool, allow_retop_toggle: bool) {
         if !self.visible.load(Ordering::Relaxed) {
             return;
         }
         let raw = self.hwnd.load(Ordering::Relaxed);
-        if raw != 0 {
-            let hwnd = HWND(raw as *mut _);
-            let (x, y, w, h) = self.physical_bounds();
-            unsafe {
-                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
-            }
+        if raw == 0 {
+            return;
+        }
+        let hwnd = HWND(raw as *mut _);
+        let bounds = self.physical_bounds();
+        let bounds_changed = self
+            .last_bounds
+            .lock()
+            .map(|mut last| {
+                if *last != Some(bounds) {
+                    *last = Some(bounds);
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(true);
+
+        let fg_above = fg_hwnd.is_some_and(|fg| is_window_above(fg, hwnd));
+        if bounds_changed || fg_above || force_z {
+            assert_overlay_topmost(
+                hwnd,
+                fg_hwnd,
+                if bounds_changed { Some(bounds) } else { None },
+                allow_retop_toggle || fg_above,
+            );
         }
     }
 }
@@ -473,7 +604,18 @@ impl OverlayView {
                         | (WS_EX_NOACTIVATE.0 as isize)
                         | (WS_EX_TOOLWINDOW.0 as isize);
                     let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
-                    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        x,
+                        y,
+                        w,
+                        h,
+                        SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                    );
+                    if let Ok(mut last) = handle.last_bounds.lock() {
+                        *last = Some((x, y, w, h));
+                    }
                     if wait_for_3d {
                         let _ = ShowWindow(hwnd, SW_HIDE);
                     }
@@ -509,6 +651,7 @@ impl OverlayView {
             let cpu_mon = Arc::new(Mutex::new(CpuMonitor::new()));
             let last_fg = Arc::new(Mutex::new(ForegroundProcess::default()));
             let last_seen_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let last_fg_fullscreen = Arc::new(AtomicBool::new(false));
             let mut ticks: u32 = 0;
 
             loop {
@@ -556,8 +699,8 @@ impl OverlayView {
                                 if let Ok(mut prev_fg) = fg_c.lock() {
                                     *prev_fg = info;
                                 }
+                                handle_c.set_target_monitor(monitor_rect_for_window(hwnd));
                                 handle_c.set_visible(true);
-                                handle_c.reassert_topmost();
                                 return true;
                             }
                             false
@@ -576,11 +719,12 @@ impl OverlayView {
                 let cpu_c = cpu_mon.clone();
                 let fg_c = last_fg.clone();
                 let seen_pid_c = last_seen_pid.clone();
+                let last_fs_c = last_fg_fullscreen.clone();
                 let err_c = etw_err_bg.clone();
                 let handle_c = handle_bg.clone();
                 let pub_c = publisher.clone();
 
-                let next = cx
+                let (next, fg_hwnd_raw, force_z, allow_retop) = cx
                     .background_executor()
                     .spawn(async move {
                         let mut d = OverlayData {
@@ -612,8 +756,21 @@ impl OverlayView {
                         }
 
                         let mut fg_changed = false;
-                        if let Some(pid) = query_foreground_pid() {
+                        let mut fs_changed = false;
+                        let mut fg_hwnd_raw: isize = 0;
+                        if let Some((pid, fg_hwnd)) = query_foreground_window() {
                             if pid != my_pid {
+                                fg_hwnd_raw = fg_hwnd.0 as isize;
+                                let is_fs = is_window_fullscreen(fg_hwnd);
+                                let prev_fs = last_fs_c.swap(is_fs, Ordering::Relaxed);
+                                fs_changed = prev_fs != is_fs;
+
+                                if is_fs {
+                                    handle_c.set_target_monitor(monitor_rect_for_window(fg_hwnd));
+                                } else {
+                                    handle_c.set_target_monitor(None);
+                                }
+
                                 let prev_seen = seen_pid_c.swap(pid, Ordering::Relaxed);
                                 if prev_seen != pid {
                                     fg_changed = true;
@@ -630,10 +787,6 @@ impl OverlayView {
                             }
                         }
 
-                        if periodic_reassert || fg_changed {
-                            handle_c.reassert_topmost();
-                        }
-
                         if let Ok(prev) = fg_c.lock() {
                             d.fg = prev.clone();
                         }
@@ -644,13 +797,25 @@ impl OverlayView {
                             p.publish(d.frames.displayed_fps, d.frames.real_fps, &d.fg.exe_name);
                         }
 
-                        d
+                        (
+                            d,
+                            fg_hwnd_raw,
+                            periodic_reassert || fg_changed || fs_changed,
+                            periodic_reassert || fg_changed || fs_changed,
+                        )
                     })
                     .await;
 
                 let updated = this.update(cx, |view, cx| {
                     view.data = next;
                     view.settings = view.handle.settings();
+                    let fg_hwnd = if fg_hwnd_raw != 0 {
+                        Some(HWND(fg_hwnd_raw as *mut _))
+                    } else {
+                        None
+                    };
+                    view.handle
+                        .reassert_topmost_for(fg_hwnd, force_z, allow_retop);
                     cx.notify();
                 });
                 if updated.is_err() {
@@ -685,7 +850,8 @@ fn perf_cap_hud_colors(severity: PerfCapSeverity) -> (u32, u32) {
 }
 
 impl Render for OverlayView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        self.handle.set_scale_factor(window.scale_factor());
         let d = &self.data;
         let perf_cap = interpret_perf_cap(
             d.perf_cap_reasons,
@@ -1483,5 +1649,24 @@ mod tests {
         assert_eq!(bottom_150.3, 66);
         assert_eq!(bottom_150.0, (2560 - 1590) / 2);
         assert_eq!(bottom_150.1, 1440 - 66 - 8);
+    }
+
+    #[test]
+    fn secondary_monitor_bounds_follow_fullscreen_display() {
+        let sec = RECT {
+            left: 2560,
+            top: 0,
+            right: 4480,
+            bottom: 1080,
+        };
+        let tr = compute_physical_bounds(
+            OverlaySettings {
+                position: OverlayPosition::TopRight,
+                scale_pct: 100,
+            },
+            1.0,
+            sec,
+        );
+        assert_eq!(tr, (4480 - 344 - 16, 16, 344, 228));
     }
 }

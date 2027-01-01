@@ -3,6 +3,7 @@
 mod autotune;
 mod cli;
 mod etw;
+mod fallback;
 mod gpu;
 mod icon;
 mod metrics;

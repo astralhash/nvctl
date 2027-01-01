@@ -1,4 +1,5 @@
 use crate::autotune::{self, AutoTuneConfig, AutoTuneEvent, AutoTuneSummary, AutoTuneTarget, StepResult};
+use crate::fallback::{self, GuardDecision};
 use crate::gpu::{GpuController, GpuSnapshot};
 use crate::icon;
 use crate::nvapi::{FanCurvePoint, FanFirmwareLimits, FanMode, LowLatencyMode};
@@ -253,9 +254,12 @@ impl NvCtlView {
         let mut initial_status =
             "Ready. Drag sliders or click numeric fields to type exact OC/voltage/power values."
                 .to_string();
-        let initial_err = false;
+        let mut initial_err = false;
         let mut deferred_apply_profile: Option<Profile> = None;
+        let mut deferred_is_guarded_perf = false;
+        let mut preserve_initial_status = false;
         let mut deferred_read_drs = false;
+        let default_power_w = snap.telemetry.power_limit.default_w;
 
         // Check if a previous FurMark auto-tune session hard-crashed/rebooted the system
         if let Some((safe_c, safe_m, safe_vb, safe_cap, msg)) =
@@ -296,23 +300,9 @@ impl NvCtlView {
                 overlay_enabled: OverlaySingletonGuard::is_running(),
             };
             let _ = profile::save_profile("default", &recovered_profile);
+            let _ = fallback::clear_fallback();
         } else if let Ok(saved) = profile::load_profile("default") {
             let t = &snap.telemetry;
-            core_offset = saved
-                .core_offset_mhz
-                .clamp(t.core_offset.min_mhz, t.core_offset.max_mhz);
-            mem_offset = saved
-                .mem_offset_mhz
-                .clamp(t.mem_offset.min_mhz, t.mem_offset.max_mhz);
-            if let Some(w) = saved.power_limit_w {
-                if w > 0 {
-                    let lo = t.power_limit.min_w;
-                    let hi = t.power_limit.max_w.max(lo);
-                    power_limit_w = if hi > 0 { w.clamp(lo, hi) } else { w };
-                }
-            }
-            voltage_boost_pct = saved.voltage_boost_pct.min(100);
-            max_core_clock_mhz = saved.max_core_clock_mhz.min(3500);
             if let Some(mut c) = saved.firmware_fan_curve {
                 for pt in &mut c {
                     pt.speed_pct = pt.speed_pct.clamp(limits.min_pct, limits.max_pct);
@@ -333,23 +323,101 @@ impl NvCtlView {
             snap.fps_limit = fps_limit;
             snap.low_latency = low_latency;
 
-            if snap.is_admin {
-                active_max_core_clock_mhz = max_core_clock_mhz;
-                initial_status = "Loaded saved profile.".to_string();
-                deferred_apply_profile = Some(saved);
+            let has_perf = saved.has_performance_overrides(default_power_w);
+            let guard_decision = if has_perf {
+                fallback::check_before_apply()
             } else {
-                // Non-admin launch: still restore all saved UI values (including max clock cap)
-                // and avoid spamming permission errors if settings are already active via startup task.
-                active_max_core_clock_mhz = max_core_clock_mhz;
-                let needs_admin = snap.telemetry.core_offset.current_mhz != core_offset
-                    || snap.telemetry.mem_offset.current_mhz != mem_offset
-                    || (power_limit_w > 0 && snap.telemetry.power_limit.current_w != power_limit_w);
-                if needs_admin {
+                GuardDecision::Proceed
+            };
+
+            match guard_decision {
+                GuardDecision::Fallback {
+                    reason,
+                    already_active,
+                    tripped_summary,
+                } => {
+                    if !already_active {
+                        let _ =
+                            fallback::trip_fallback("default", &saved, default_power_w, reason.clone());
+                    }
+                    core_offset = 0;
+                    mem_offset = 0;
+                    voltage_boost_pct = 0;
+                    max_core_clock_mhz = 0;
+                    active_max_core_clock_mhz = 0;
+                    if default_power_w > 0 {
+                        power_limit_w = default_power_w;
+                    }
+                    let summary = tripped_summary
+                        .unwrap_or_else(|| fallback::format_perf_summary(&saved, default_power_w));
+                    initial_status = format!(
+                        "Auto-fallback active (skipped {}): {}. Lower settings and click Apply to resume auto-apply.",
+                        summary, reason
+                    );
+                    initial_err = true;
+                    preserve_initial_status = true;
+                    profile::write_apply_log(&format!("FALLBACK (GUI): {initial_status}"));
+                    if snap.is_admin {
+                        deferred_apply_profile = Some(saved.with_stock_performance(default_power_w));
+                    }
+                }
+                GuardDecision::BypassShiftHeld => {
+                    core_offset = 0;
+                    mem_offset = 0;
+                    voltage_boost_pct = 0;
+                    max_core_clock_mhz = 0;
+                    active_max_core_clock_mhz = 0;
+                    if default_power_w > 0 {
+                        power_limit_w = default_power_w;
+                    }
                     initial_status =
-                        "Loaded saved profile (run as Administrator to apply OC/power/max clock cap)."
+                        "Shift held at launch: skipped auto-applying saved OC settings (kept stock clocks)."
                             .to_string();
-                } else {
-                    initial_status = "Loaded saved profile.".to_string();
+                    initial_err = true;
+                    preserve_initial_status = true;
+                    profile::write_apply_log("BYPASS (GUI): Shift held — skipped saved OC settings");
+                    if snap.is_admin {
+                        deferred_apply_profile = Some(saved.with_stock_performance(default_power_w));
+                    }
+                }
+                GuardDecision::Proceed => {
+                    core_offset = saved
+                        .core_offset_mhz
+                        .clamp(t.core_offset.min_mhz, t.core_offset.max_mhz);
+                    mem_offset = saved
+                        .mem_offset_mhz
+                        .clamp(t.mem_offset.min_mhz, t.mem_offset.max_mhz);
+                    if let Some(w) = saved.power_limit_w {
+                        if w > 0 {
+                            let lo = t.power_limit.min_w;
+                            let hi = t.power_limit.max_w.max(lo);
+                            power_limit_w = if hi > 0 { w.clamp(lo, hi) } else { w };
+                        }
+                    }
+                    voltage_boost_pct = saved.voltage_boost_pct.min(100);
+                    max_core_clock_mhz = saved.max_core_clock_mhz.min(3500);
+
+                    if snap.is_admin {
+                        active_max_core_clock_mhz = max_core_clock_mhz;
+                        initial_status = "Loaded saved profile.".to_string();
+                        deferred_apply_profile = Some(saved);
+                        deferred_is_guarded_perf = has_perf;
+                    } else {
+                        // Non-admin launch: still restore all saved UI values (including max clock cap)
+                        // and avoid spamming permission errors if settings are already active via startup task.
+                        active_max_core_clock_mhz = max_core_clock_mhz;
+                        let needs_admin = snap.telemetry.core_offset.current_mhz != core_offset
+                            || snap.telemetry.mem_offset.current_mhz != mem_offset
+                            || (power_limit_w > 0
+                                && snap.telemetry.power_limit.current_w != power_limit_w);
+                        if needs_admin {
+                            initial_status =
+                                "Loaded saved profile (run as Administrator to apply OC/power/max clock cap)."
+                                    .to_string();
+                        } else {
+                            initial_status = "Loaded saved profile.".to_string();
+                        }
+                    }
                 }
             }
         } else {
@@ -359,15 +427,30 @@ impl NvCtlView {
         // Run slow DRS reads / startup profile apply off the UI thread so the first frame paints immediately.
         if let Some(saved) = deferred_apply_profile {
             let gpu_init = gpu.clone();
+            let gpu_verify = gpu.clone();
+            let saved_for_verify = saved.clone();
             cx.spawn(async move |this, cx| {
                 let res = cx
                     .background_executor()
                     .spawn(async move {
                         let g = gpu_init.lock().ok()?;
+                        if deferred_is_guarded_perf {
+                            let _ = fallback::arm_before_apply("default", &saved, default_power_w);
+                        }
                         let errs = profile::apply_profile(&g, &saved);
+                        if deferred_is_guarded_perf {
+                            let _ = fallback::mark_apply_finished();
+                        }
                         let refreshed = g.snapshot_fast().ok();
                         let overlay_running = OverlaySingletonGuard::is_running();
-                        Some((errs, refreshed, saved.fps_limit, saved.low_latency, saved.max_core_clock_mhz, overlay_running))
+                        Some((
+                            errs,
+                            refreshed,
+                            saved.fps_limit,
+                            saved.low_latency,
+                            saved.max_core_clock_mhz,
+                            overlay_running,
+                        ))
                     })
                     .await;
                 if let Some((errs, refreshed, saved_fps, saved_ll, saved_cap, overlay_running)) = res
@@ -384,16 +467,75 @@ impl NvCtlView {
                             view.active_max_core_clock_mhz = saved_cap.min(3500);
                         }
                         view.overlay_running = overlay_running;
-                        if errs.is_empty() {
-                            view.status_msg = "Loaded & applied saved profile.".to_string();
-                            view.status_is_err = false;
-                        } else {
-                            view.status_msg =
-                                format!("Loaded saved profile with warnings: {}", errs.join(" | "));
-                            view.status_is_err = true;
+                        if !preserve_initial_status {
+                            if errs.is_empty() {
+                                view.status_msg = "Loaded & applied saved profile.".to_string();
+                                view.status_is_err = false;
+                            } else {
+                                view.status_msg = format!(
+                                    "Loaded saved profile with warnings: {}",
+                                    errs.join(" | ")
+                                );
+                                view.status_is_err = true;
+                            }
                         }
                         cx.notify();
                     });
+
+                    // Hold pending_verification across the post-apply stability window while probing GPU health.
+                    if deferred_is_guarded_perf {
+                        let mut elapsed = 0u64;
+                        let mut failed_reason: Option<String> = None;
+                        while elapsed < fallback::STABILITY_WINDOW_SECS {
+                            let step = (fallback::STABILITY_WINDOW_SECS - elapsed)
+                                .min(fallback::STABILITY_POLL_SECS);
+                            cx.background_executor()
+                                .timer(Duration::from_secs(step))
+                                .await;
+                            elapsed += step;
+                            let probe = gpu_verify
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.snapshot_fast().err().map(|e| e.to_string()));
+                            if let Some(err) = probe {
+                                failed_reason = Some(format!(
+                                    "GPU stopped responding during {}s stability check: {err}",
+                                    fallback::STABILITY_WINDOW_SECS
+                                ));
+                                break;
+                            }
+                        }
+
+                        if let Some(reason) = failed_reason {
+                            if let Ok(g) = gpu_verify.lock() {
+                                let safe = saved_for_verify.with_stock_performance(default_power_w);
+                                let _ = profile::apply_profile(&g, &safe);
+                            }
+                            let _ = fallback::trip_fallback(
+                                "default",
+                                &saved_for_verify,
+                                default_power_w,
+                                reason.clone(),
+                            );
+                            let msg = format!(
+                                "Auto-fallback triggered: {reason}. Reverted performance settings to stock."
+                            );
+                            profile::write_apply_log(&format!("FALLBACK (GUI): {msg}"));
+                            let _ = this.update(cx, |view, cx| {
+                                view.set_oc_value(OcField::Core, 0, true);
+                                view.set_oc_value(OcField::Mem, 0, true);
+                                view.set_oc_value(OcField::Voltage, 0, true);
+                                view.set_oc_value(OcField::MaxClock, 0, true);
+                                view.active_max_core_clock_mhz = 0;
+                                if default_power_w > 0 {
+                                    view.set_oc_value(OcField::Power, default_power_w as i32, true);
+                                }
+                                view.set_err(msg, cx);
+                            });
+                        } else {
+                            let _ = fallback::confirm_stable();
+                        }
+                    }
                 }
             })
             .detach();
@@ -1041,6 +1183,7 @@ impl NvCtlView {
         match res {
             Ok(()) => {
                 self.active_max_core_clock_mhz = self.max_core_clock_mhz;
+                let _ = fallback::clear_fallback();
                 let suffix = self.autosave_default_profile().unwrap_or_default();
                 let cap_txt = if self.max_core_clock_mhz == 0 {
                     "Unlocked".to_string()
@@ -1418,6 +1561,8 @@ impl NvCtlView {
         if name.eq_ignore_ascii_case("default")
             || name.eq_ignore_ascii_case("factory_curve")
             || name.eq_ignore_ascii_case("autotune_state")
+            || name.eq_ignore_ascii_case("overlay_settings")
+            || name.eq_ignore_ascii_case("apply_guard")
         {
             self.set_err(
                 format!("'{name}' is a reserved name — choose another preset name."),
@@ -1487,6 +1632,7 @@ impl NvCtlView {
                 }
                 // Keep default startup profile synced with the newly loaded preset
                 let _ = profile::save_profile("default", &p);
+                let _ = fallback::clear_fallback();
                 self.active_preset_name = Some(name.to_string());
                 self.preset_name_input = name.to_string();
                 self.preset_panel = None;
@@ -4177,7 +4323,7 @@ impl Render for NvCtlView {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(TEXT_MUTED))
-                                    .child("Anti-cheat-safe DxgKrnl ETW HUD · Use the top-right Overlay switch or Ctrl+Shift+O to toggle."),
+                                    .child("Anti-cheat-safe DxgKrnl ETW HUD · Ctrl+Shift+O to toggle · Requires Borderless or Fullscreen Optimizations (true Exclusive Fullscreen bypasses DWM)."),
                             ),
                     ),
             )

@@ -103,6 +103,32 @@ impl Profile {
             }
         }
     }
+
+    /// Returns true if this profile modifies GPU performance settings (clocks, voltage, clock cap,
+    /// or non-default power limit) that could cause instability or a reboot loop.
+    pub fn has_performance_overrides(&self, default_power_w: u32) -> bool {
+        self.core_offset_mhz != 0
+            || self.mem_offset_mhz != 0
+            || self.voltage_boost_pct > 0
+            || self.max_core_clock_mhz > 0
+            || matches!(self.power_limit_w, Some(w) if w > 0 && default_power_w > 0 && w != default_power_w)
+    }
+
+    /// Returns a copy of this profile with all performance overrides reset to safe stock values,
+    /// preserving non-crashy preferences (fan curve, FPS cap, low latency, overlay).
+    pub fn with_stock_performance(&self, default_power_w: u32) -> Self {
+        let mut safe = self.clone();
+        safe.core_offset_mhz = 0;
+        safe.mem_offset_mhz = 0;
+        safe.voltage_boost_pct = 0;
+        safe.max_core_clock_mhz = 0;
+        safe.power_limit_w = if default_power_w > 0 {
+            Some(default_power_w)
+        } else {
+            None
+        };
+        safe
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,6 +210,7 @@ pub fn list_named_presets() -> Vec<String> {
             || stem.eq_ignore_ascii_case("factory_curve")
             || stem.eq_ignore_ascii_case("autotune_state")
             || stem.eq_ignore_ascii_case("overlay_settings")
+            || stem.eq_ignore_ascii_case("apply_guard")
         {
             continue;
         }
@@ -399,5 +426,45 @@ mod tests {
         assert_eq!(parsed, custom);
         assert!(parsed.position.is_bar());
         assert!((parsed.scale_factor() - 1.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn performance_override_detection_and_stock_fallback_preserve_non_oc_settings() {
+        let stock = Profile {
+            core_offset_mhz: 0,
+            mem_offset_mhz: 0,
+            power_limit_w: Some(200),
+            voltage_boost_pct: 0,
+            max_core_clock_mhz: 0,
+            fan_mode: Some(SavedFanMode::Auto),
+            firmware_fan_curve: None,
+            manual_fan_pct: None,
+            fps_limit: 144,
+            low_latency: LowLatencyMode::On,
+            overlay_enabled: true,
+        };
+        assert!(!stock.has_performance_overrides(200));
+        assert!(stock.has_performance_overrides(250));
+
+        let oc = Profile {
+            core_offset_mhz: 200,
+            mem_offset_mhz: 800,
+            power_limit_w: Some(260),
+            voltage_boost_pct: 50,
+            max_core_clock_mhz: 2900,
+            ..stock.clone()
+        };
+        assert!(oc.has_performance_overrides(200));
+
+        let safe = oc.with_stock_performance(200);
+        assert!(!safe.has_performance_overrides(200));
+        assert_eq!(safe.core_offset_mhz, 0);
+        assert_eq!(safe.mem_offset_mhz, 0);
+        assert_eq!(safe.voltage_boost_pct, 0);
+        assert_eq!(safe.max_core_clock_mhz, 0);
+        assert_eq!(safe.power_limit_w, Some(200));
+        assert_eq!(safe.fps_limit, 144);
+        assert_eq!(safe.low_latency, LowLatencyMode::On);
+        assert!(safe.overlay_enabled);
     }
 }
