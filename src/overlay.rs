@@ -654,13 +654,19 @@ impl OverlayView {
             let last_fg_fullscreen = Arc::new(AtomicBool::new(false));
             let mut ticks: u32 = 0;
 
+            const VISIBLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+            const HIDDEN_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(250))
-                    .await;
+                let poll_interval = if handle_bg.is_visible() {
+                    VISIBLE_POLL_INTERVAL
+                } else {
+                    HIDDEN_POLL_INTERVAL
+                };
+                cx.background_executor().timer(poll_interval).await;
 
                 // Pause telemetry polling while hidden; if deferred on startup, watch for
-                // the first fullscreen 3D app and auto-show once detected.
+                // the first fullscreen 3D app and auto-show once detected (at 1 Hz).
                 if !handle_bg.is_visible() {
                     if !handle_bg.is_waiting_for_3d() {
                         continue;
