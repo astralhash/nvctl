@@ -15,10 +15,10 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, MF_SEPARATOR,
-    MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP,
-    WNDCLASSW,
+    MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SMTO_ABORTIFHUNG,
+    SendMessageTimeoutW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
+    WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
 };
 use windows::core::PCWSTR;
 
@@ -26,6 +26,8 @@ const TRAY_CLASS_NAME: &str = "nvctl-overlay-tray";
 const WM_TRAY_ICON: u32 = WM_APP + 1;
 const WM_REMOTE_EXIT: u32 = WM_APP + 2;
 const WM_REMOTE_RELOAD_CONFIG: u32 = WM_APP + 3;
+const WM_REMOTE_TOGGLE_VISIBLE: u32 = WM_APP + 4;
+const WM_REMOTE_GET_VISIBLE: u32 = WM_APP + 5;
 
 const HOTKEY_ID: i32 = 1;
 const TRAY_ICON_ID: u32 = 1;
@@ -75,6 +77,62 @@ pub fn request_running_overlay_reload() -> bool {
         }
     }
     false
+}
+
+/// Toggles visibility of a running `nvctl overlay` process and returns the new visibility state.
+pub fn request_running_overlay_toggle() -> Option<bool> {
+    let class_wide: Vec<u16> = TRAY_CLASS_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(PCWSTR(class_wide.as_ptr()), PCWSTR::null()) {
+            if !hwnd.0.is_null() {
+                let mut result: usize = 0;
+                let ok = SendMessageTimeoutW(
+                    hwnd,
+                    WM_REMOTE_TOGGLE_VISIBLE,
+                    WPARAM(0),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG,
+                    150,
+                    Some(&mut result),
+                );
+                if ok.0 != 0 {
+                    return Some(result != 0);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Queries whether a running `nvctl overlay` process is currently visible.
+pub fn query_running_overlay_visible() -> Option<bool> {
+    let class_wide: Vec<u16> = TRAY_CLASS_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(PCWSTR(class_wide.as_ptr()), PCWSTR::null()) {
+            if !hwnd.0.is_null() {
+                let mut result: usize = 0;
+                let ok = SendMessageTimeoutW(
+                    hwnd,
+                    WM_REMOTE_GET_VISIBLE,
+                    WPARAM(0),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG,
+                    150,
+                    Some(&mut result),
+                );
+                if ok.0 != 0 {
+                    return Some(result != 0);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Starts the Win32 system tray icon + global `Ctrl+Shift+O` hotkey loop on a background thread.
@@ -217,6 +275,23 @@ unsafe extern "system" fn tray_wnd_proc(
                 ctx.overlay.reload_settings();
             }
             LRESULT(0)
+        }
+        WM_REMOTE_TOGGLE_VISIBLE => {
+            let visible = TRAY_CTX
+                .get()
+                .map(|ctx| {
+                    ctx.overlay.toggle();
+                    ctx.overlay.is_visible()
+                })
+                .unwrap_or(false);
+            LRESULT(if visible { 1 } else { 0 })
+        }
+        WM_REMOTE_GET_VISIBLE => {
+            let visible = TRAY_CTX
+                .get()
+                .map(|ctx| ctx.overlay.is_visible())
+                .unwrap_or(false);
+            LRESULT(if visible { 1 } else { 0 })
         }
         WM_DESTROY => {
             unsafe { PostQuitMessage(0) };

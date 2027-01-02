@@ -175,6 +175,7 @@ struct NvCtlView {
     // Startup task & overlay process state
     startup_enabled: bool,
     overlay_running: bool,
+    overlay_visible: bool,
     overlay_fps: f32,
     overlay_exe: String,
     overlay_settings: OverlaySettings,
@@ -580,10 +581,11 @@ impl NvCtlView {
                 .spawn(async move {
                     let live = gpu_bg.lock().ok().and_then(|g| g.poll_live().ok())?;
                     let ov = overlay::read_overlay_live_fps();
-                    Some((live, ov))
+                    let ov_vis = tray::query_running_overlay_visible();
+                    Some((live, ov, ov_vis))
                 })
                 .await;
-            if let Some((live, ov)) = next {
+            if let Some((live, ov, ov_vis)) = next {
                 let updated = this.update(cx, |view, cx| {
                     view.snap.telemetry = live.telemetry;
                     view.snap.core_voltage_mv = live.core_voltage_mv;
@@ -597,6 +599,7 @@ impl NvCtlView {
                         view.vf_history.push_back((clk, mv));
                     }
                     view.overlay_running = OverlaySingletonGuard::is_running();
+                    view.overlay_visible = ov_vis.unwrap_or(false);
                     if let Some((fps, exe)) = ov {
                         // Clear session stock baseline whenever the active game changes
                         if let Some((_, ref base_exe)) = view.stock_efficiency {
@@ -686,6 +689,7 @@ impl NvCtlView {
             low_latency,
             startup_enabled,
             overlay_running: OverlaySingletonGuard::is_running(),
+            overlay_visible: tray::query_running_overlay_visible().unwrap_or(false),
             overlay_fps: 0.0,
             overlay_exe: String::new(),
             overlay_settings: profile::load_overlay_settings(),
@@ -1454,6 +1458,7 @@ impl NvCtlView {
         if OverlaySingletonGuard::is_running() {
             if tray::request_running_overlay_exit() {
                 self.overlay_running = false;
+                self.overlay_visible = false;
                 let suffix = self.autosave_default_profile().unwrap_or_default();
                 self.set_ok(format!("Stopped overlay process.{suffix}"), cx);
             } else {
@@ -1467,6 +1472,7 @@ impl NvCtlView {
             match overlay::spawn_overlay_if_not_running(Some(gpu_index), false) {
                 Ok(_) => {
                     self.overlay_running = true;
+                    self.overlay_visible = !self.overlay_settings.hide_on_desktop;
                     let suffix = self.autosave_default_profile().unwrap_or_default();
                     self.set_ok(
                         format!(
@@ -1480,15 +1486,38 @@ impl NvCtlView {
         }
     }
 
+    fn toggle_overlay_visibility(&mut self, cx: &mut Context<Self>) {
+        if OverlaySingletonGuard::is_running() {
+            if let Some(visible) = tray::request_running_overlay_toggle() {
+                self.overlay_running = true;
+                self.overlay_visible = visible;
+                let state = if visible { "shown" } else { "hidden" };
+                self.set_ok(format!("Overlay {state} (Ctrl+Shift+O)."), cx);
+            } else {
+                self.set_err(
+                    "Could not reach overlay window — use Ctrl+Shift+O or the tray icon.",
+                    cx,
+                );
+            }
+        } else {
+            self.toggle_overlay(cx);
+        }
+    }
+
     fn update_overlay_settings(&mut self, next: OverlaySettings, cx: &mut Context<Self>) {
         self.overlay_settings = next;
         match profile::save_overlay_settings(&next) {
             Ok(_) => {
                 let reloaded = tray::request_running_overlay_reload();
                 let live_note = if reloaded { " · updated live" } else { "" };
+                let desktop_note = if next.hide_on_desktop {
+                    " · Hide on desktop"
+                } else {
+                    ""
+                };
                 self.set_ok(
                     format!(
-                        "Overlay saved: {} · {}%{live_note}",
+                        "Overlay saved: {} · {}%{desktop_note}{live_note}",
                         next.position.label(),
                         next.scale_pct
                     ),
@@ -4231,6 +4260,7 @@ impl Render for NvCtlView {
         // --- Overlay Settings Card ---
         let current_pos = self.overlay_settings.position;
         let current_scale = self.overlay_settings.scale_pct;
+        let hide_on_desktop = self.overlay_settings.hide_on_desktop;
 
         let pos_btn = |id: &'static str, pos: OverlayPosition, label: &'static str, cx: &mut Context<Self>| {
             let selected = current_pos == pos;
@@ -4308,12 +4338,13 @@ impl Render for NvCtlView {
             .bg(rgb(BG_CARD))
             .border_1()
             .border_color(rgb(BORDER))
-            // Status header (no duplicate enable toggle)
+            // Status header + visibility toggle
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(12.0))
                     .child(
                         div()
                             .flex()
@@ -4347,10 +4378,12 @@ impl Render for NvCtlView {
                                             } else {
                                                 TEXT_MUTED
                                             }))
-                                            .child(if self.overlay_running {
-                                                "Running"
-                                            } else {
+                                            .child(if !self.overlay_running {
                                                 "Stopped"
+                                            } else if self.overlay_visible {
+                                                "Running · Visible"
+                                            } else {
+                                                "Running · Hidden"
                                             }),
                                     ),
                             )
@@ -4358,9 +4391,22 @@ impl Render for NvCtlView {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(TEXT_MUTED))
-                                    .child("Anti-cheat-safe DxgKrnl ETW HUD · Ctrl+Shift+O to toggle · Requires Borderless or Fullscreen Optimizations (true Exclusive Fullscreen bypasses DWM)."),
+                                    .child("Anti-cheat-safe DxgKrnl ETW HUD · Hotkey: Ctrl+Shift+O · Requires Borderless or Fullscreen Optimizations."),
                             ),
-                    ),
+                    )
+                    .child(self.small_btn(
+                        "overlay-vis-toggle",
+                        if !self.overlay_running {
+                            "Start Overlay"
+                        } else if self.overlay_visible {
+                            "Hide Overlay"
+                        } else {
+                            "Show Overlay"
+                        },
+                        self.overlay_running && self.overlay_visible,
+                        |this, _, _, cx| this.toggle_overlay_visibility(cx),
+                        cx,
+                    )),
             )
             // Screen Position preview (4 corners + Top Bar + Bottom Bar)
             .child(
@@ -4472,6 +4518,43 @@ impl Render for NvCtlView {
                             ),
                     )
                     .child(scale_row),
+            )
+            // Hide on desktop toggle
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .child("Hide on Desktop"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child("Auto-hide when no active ETW 3D process is selected"),
+                            ),
+                    )
+                    .child(self.small_btn(
+                        "overlay-hide-desktop",
+                        if hide_on_desktop { "On" } else { "Off" },
+                        hide_on_desktop,
+                        |this, _, _, cx| {
+                            let mut next = this.overlay_settings;
+                            next.hide_on_desktop = !next.hide_on_desktop;
+                            this.update_overlay_settings(next, cx);
+                        },
+                        cx,
+                    )),
             );
 
         // --- Main Navigation Tab Bar (refined elevated segmented bar with subtle green underline) ---

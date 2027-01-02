@@ -189,6 +189,8 @@ pub struct OverlayHandle {
     hwnd: Arc<AtomicIsize>,
     visible: Arc<AtomicBool>,
     waiting_for_3d: Arc<AtomicBool>,
+    user_hidden: Arc<AtomicBool>,
+    manual_show: Arc<AtomicBool>,
     scale_bits: Arc<AtomicU32>,
     settings: Arc<Mutex<OverlaySettings>>,
     target_monitor: Arc<Mutex<Option<RECT>>>,
@@ -201,6 +203,8 @@ impl OverlayHandle {
             hwnd: Arc::new(AtomicIsize::new(0)),
             visible: Arc::new(AtomicBool::new(false)),
             waiting_for_3d: Arc::new(AtomicBool::new(false)),
+            user_hidden: Arc::new(AtomicBool::new(false)),
+            manual_show: Arc::new(AtomicBool::new(false)),
             scale_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             settings: Arc::new(Mutex::new(profile::load_overlay_settings())),
             target_monitor: Arc::new(Mutex::new(None)),
@@ -216,19 +220,29 @@ impl OverlayHandle {
     }
 
     pub fn reload_settings(&self) {
+        let prev_hide = self.settings().hide_on_desktop;
         let next = profile::load_overlay_settings();
         if let Ok(mut s) = self.settings.lock() {
             *s = next;
         }
-        let raw = self.hwnd.load(Ordering::SeqCst);
-        if raw != 0 {
-            let hwnd = HWND(raw as *mut _);
-            let bounds = self.physical_bounds();
-            if let Ok(mut last) = self.last_bounds.lock() {
-                *last = Some(bounds);
+        if next.hide_on_desktop && !prev_hide {
+            self.manual_show.store(false, Ordering::SeqCst);
+        } else if !next.hide_on_desktop && prev_hide {
+            if !self.is_visible() && !self.is_user_hidden() && !self.is_waiting_for_3d() {
+                self.apply_window_visibility(true);
             }
-            let fg_hwnd = query_foreground_window().map(|(_, h)| h);
-            assert_overlay_topmost(hwnd, fg_hwnd, Some(bounds), true);
+        }
+        if self.is_visible() {
+            let raw = self.hwnd.load(Ordering::SeqCst);
+            if raw != 0 {
+                let hwnd = HWND(raw as *mut _);
+                let bounds = self.physical_bounds();
+                if let Ok(mut last) = self.last_bounds.lock() {
+                    *last = Some(bounds);
+                }
+                let fg_hwnd = query_foreground_window().map(|(_, h)| h);
+                assert_overlay_topmost(hwnd, fg_hwnd, Some(bounds), true);
+            }
         }
     }
 
@@ -238,6 +252,18 @@ impl OverlayHandle {
 
     pub fn is_waiting_for_3d(&self) -> bool {
         self.waiting_for_3d.load(Ordering::Relaxed)
+    }
+
+    pub fn is_user_hidden(&self) -> bool {
+        self.user_hidden.load(Ordering::Relaxed)
+    }
+
+    pub fn is_manual_show(&self) -> bool {
+        self.manual_show.load(Ordering::Relaxed)
+    }
+
+    pub fn clear_manual_show(&self) {
+        self.manual_show.store(false, Ordering::Relaxed);
     }
 
     fn set_scale_factor(&self, scale: f32) {
@@ -266,9 +292,7 @@ impl OverlayHandle {
         compute_physical_bounds(self.settings(), scale, mon)
     }
 
-    pub fn set_visible(&self, show: bool) {
-        // Any explicit show/hide (hotkey, tray click, or 3D trigger) exits deferred startup mode.
-        self.waiting_for_3d.store(false, Ordering::SeqCst);
+    fn apply_window_visibility(&self, show: bool) {
         self.visible.store(show, Ordering::SeqCst);
         let raw = self.hwnd.load(Ordering::SeqCst);
         if raw != 0 {
@@ -294,6 +318,23 @@ impl OverlayHandle {
                 }
             }
         }
+    }
+
+    pub fn set_visible(&self, show: bool) {
+        // Explicit user show/hide (hotkey, tray click, or GUI toggle) exits deferred startup mode.
+        self.waiting_for_3d.store(false, Ordering::SeqCst);
+        self.user_hidden.store(!show, Ordering::SeqCst);
+        self.manual_show.store(show, Ordering::SeqCst);
+        self.apply_window_visibility(show);
+    }
+
+    fn set_auto_visible(&self, show: bool) {
+        if show {
+            self.waiting_for_3d.store(false, Ordering::SeqCst);
+            self.user_hidden.store(false, Ordering::SeqCst);
+            self.manual_show.store(false, Ordering::SeqCst);
+        }
+        self.apply_window_visibility(show);
     }
 
     pub fn toggle(&self) {
@@ -571,11 +612,60 @@ impl Drop for OverlaySingletonGuard {
     }
 }
 
+/// Lazily starts the kernel ETW PresentMon session on first use so `--wait-for-3d` and
+/// `hide_on_desktop` idle states incur zero background ETW/DxgKrnl event processing.
+struct LazyEtwTracer {
+    tracer: Option<Arc<PresentTracer>>,
+    err: Option<String>,
+    attempted: bool,
+}
+
+impl LazyEtwTracer {
+    fn new(start_immediately: bool) -> Self {
+        let mut s = Self {
+            tracer: None,
+            err: None,
+            attempted: false,
+        };
+        if start_immediately {
+            s.ensure_started();
+        }
+        s
+    }
+
+    fn ensure_started(&mut self) -> Option<Arc<PresentTracer>> {
+        if !self.attempted {
+            self.attempted = true;
+            match PresentTracer::start() {
+                Ok(t) => {
+                    self.tracer = Some(Arc::new(t));
+                    self.err = None;
+                }
+                Err(e) => {
+                    self.tracer = None;
+                    self.err = Some(e.to_string());
+                }
+            }
+        }
+        self.tracer.clone()
+    }
+
+    fn error(&self) -> Option<String> {
+        self.err.clone()
+    }
+
+    fn stop(&self) {
+        if let Some(tr) = &self.tracer {
+            tr.stop();
+        }
+    }
+}
+
 struct OverlayView {
     data: OverlayData,
     handle: OverlayHandle,
     settings: OverlaySettings,
-    _tracer: Option<Arc<PresentTracer>>,
+    _tracer: Arc<Mutex<LazyEtwTracer>>,
     _singleton: OverlaySingletonGuard,
 }
 
@@ -588,6 +678,8 @@ impl OverlayView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let initial_settings = handle.settings();
+        let start_hidden = wait_for_3d || initial_settings.hide_on_desktop;
         // Make this window click-through, topmost, non-activating, and hidden from Alt-Tab
         handle.set_scale_factor(window.scale_factor());
         if let Ok(wh) = window.window_handle() {
@@ -616,34 +708,34 @@ impl OverlayView {
                     if let Ok(mut last) = handle.last_bounds.lock() {
                         *last = Some((x, y, w, h));
                     }
-                    if wait_for_3d {
+                    if start_hidden {
                         let _ = ShowWindow(hwnd, SW_HIDE);
                     }
                 }
             }
         }
-        handle.visible.store(!wait_for_3d, Ordering::SeqCst);
+        handle.visible.store(!start_hidden, Ordering::SeqCst);
         handle.waiting_for_3d.store(wait_for_3d, Ordering::SeqCst);
+        handle.user_hidden.store(false, Ordering::SeqCst);
+        handle.manual_show.store(false, Ordering::SeqCst);
 
-        // Start zero-injection ETW PresentMon frame tracer (requires Admin)
-        let (tracer, etw_err) = match PresentTracer::start() {
-            Ok(t) => (Some(Arc::new(t)), None),
-            Err(e) => (None, Some(e.to_string())),
-        };
+        // Defer starting the kernel ETW PresentMon session while hidden on startup
+        // (`--wait-for-3d` or `hide_on_desktop`) to avoid background ETW CPU wakeups on desktop.
+        let tracer = Arc::new(Mutex::new(LazyEtwTracer::new(!start_hidden)));
+        let initial_etw_err = tracer.lock().ok().and_then(|t| t.error());
 
         // Start the system tray icon + global Ctrl+Shift+O hotkey; when Exit Overlay is clicked,
-        // stop ETW cleanly and exit this standalone overlay process.
+        // stop ETW cleanly (if started) and exit this standalone overlay process.
         let tracer_for_exit = tracer.clone();
         tray::start_overlay_tray(handle.clone(), move || {
-            if let Some(tr) = &tracer_for_exit {
-                tr.stop();
+            if let Ok(t) = tracer_for_exit.lock() {
+                t.stop();
             }
             std::process::exit(0);
         });
 
         let tracer_bg = tracer.clone();
         let handle_bg = handle.clone();
-        let etw_err_bg = etw_err.clone();
         let my_pid = std::process::id();
         let publisher = Arc::new(OverlayLivePublisher::create());
 
@@ -653,9 +745,11 @@ impl OverlayView {
             let last_seen_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
             let last_fg_fullscreen = Arc::new(AtomicBool::new(false));
             let mut ticks: u32 = 0;
+            let mut no_etw_ticks: u32 = 0;
 
             const VISIBLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
             const HIDDEN_POLL_INTERVAL: Duration = Duration::from_secs(1);
+            const AUTO_HIDE_GRACE_TICKS: u32 = 8; // ~2 seconds without active ETW frames
 
             loop {
                 let poll_interval = if handle_bg.is_visible() {
@@ -665,10 +759,14 @@ impl OverlayView {
                 };
                 cx.background_executor().timer(poll_interval).await;
 
-                // Pause telemetry polling while hidden; if deferred on startup, watch for
-                // the first fullscreen 3D app and auto-show once detected (at 1 Hz).
+                // Pause telemetry polling while hidden; if deferred on startup or auto-hidden
+                // on desktop, watch for an active ETW / 3D app and auto-show once detected (at 1 Hz).
                 if !handle_bg.is_visible() {
-                    if !handle_bg.is_waiting_for_3d() {
+                    no_etw_ticks = 0;
+                    let hide_on_desktop = handle_bg.settings().hide_on_desktop;
+                    if handle_bg.is_user_hidden()
+                        || (!handle_bg.is_waiting_for_3d() && !hide_on_desktop)
+                    {
                         continue;
                     }
                     let tracer_c = tracer_bg.clone();
@@ -682,7 +780,11 @@ impl OverlayView {
                             let Some((pid, hwnd)) = query_foreground_window() else {
                                 return false;
                             };
-                            if pid == my_pid || !is_window_fullscreen(hwnd) {
+                            if pid == my_pid {
+                                return false;
+                            }
+                            let is_fs = is_window_fullscreen(hwnd);
+                            if !hide_on_desktop && !is_fs {
                                 return false;
                             }
                             let info = inspect_process(pid);
@@ -691,22 +793,34 @@ impl OverlayView {
                             {
                                 return false;
                             }
-                            let prev = seen_pid_c.swap(pid, Ordering::Relaxed);
-                            if prev != pid {
-                                if let Some(tr) = &tracer_c {
-                                    tr.set_target_pid(pid);
-                                }
+                            // Only start the ETW session once a real 3D/fullscreen candidate is present.
+                            if !is_fs && info.detected_api.is_empty() {
+                                return false;
                             }
-                            let etw_active = tracer_c.as_ref().is_some_and(|tr| {
+                            let tr_opt = tracer_c.lock().ok().and_then(|mut t| t.ensure_started());
+                            let _ = seen_pid_c.swap(pid, Ordering::Relaxed);
+                            if let Some(tr) = &tr_opt {
+                                tr.set_target_pid(pid);
+                            }
+                            let etw_active = tr_opt.as_ref().is_some_and(|tr| {
                                 let snap = tr.snapshot();
-                                snap.displayed_fps >= 1.0 || !snap.api_hint.is_empty()
+                                snap.displayed_fps >= 1.0 || (is_fs && !snap.api_hint.is_empty())
                             });
-                            if !info.detected_api.is_empty() || etw_active {
+                            let should_show = if hide_on_desktop {
+                                etw_active || (is_fs && !info.detected_api.is_empty())
+                            } else {
+                                !info.detected_api.is_empty() || etw_active
+                            };
+                            if should_show {
                                 if let Ok(mut prev_fg) = fg_c.lock() {
                                     *prev_fg = info;
                                 }
-                                handle_c.set_target_monitor(monitor_rect_for_window(hwnd));
-                                handle_c.set_visible(true);
+                                if is_fs {
+                                    handle_c.set_target_monitor(monitor_rect_for_window(hwnd));
+                                } else {
+                                    handle_c.set_target_monitor(None);
+                                }
+                                handle_c.set_auto_visible(true);
                                 return true;
                             }
                             false
@@ -726,15 +840,18 @@ impl OverlayView {
                 let fg_c = last_fg.clone();
                 let seen_pid_c = last_seen_pid.clone();
                 let last_fs_c = last_fg_fullscreen.clone();
-                let err_c = etw_err_bg.clone();
                 let handle_c = handle_bg.clone();
                 let pub_c = publisher.clone();
 
                 let (next, fg_hwnd_raw, force_z, allow_retop) = cx
                     .background_executor()
                     .spawn(async move {
+                        let (tr_opt, etw_err) = match tracer_c.lock() {
+                            Ok(mut t) => (t.ensure_started(), t.error()),
+                            Err(_) => (None, None),
+                        };
                         let mut d = OverlayData {
-                            etw_status: err_c,
+                            etw_status: etw_err,
                             ..Default::default()
                         };
 
@@ -785,7 +902,7 @@ impl OverlayView {
                                         if let Ok(mut prev) = fg_c.lock() {
                                             *prev = info;
                                         }
-                                        if let Some(tr) = &tracer_c {
+                                        if let Some(tr) = &tr_opt {
                                             tr.set_target_pid(pid);
                                         }
                                     }
@@ -796,7 +913,7 @@ impl OverlayView {
                         if let Ok(prev) = fg_c.lock() {
                             d.fg = prev.clone();
                         }
-                        if let Some(tr) = &tracer_c {
+                        if let Some(tr) = &tr_opt {
                             d.frames = tr.snapshot();
                         }
                         if let Some(p) = pub_c.as_ref() {
@@ -811,6 +928,28 @@ impl OverlayView {
                         )
                     })
                     .await;
+
+                let has_active_etw = !next.fg.exe_name.is_empty()
+                    && !is_excluded_process(&next.fg.exe_name)
+                    && !is_non_3d_fullscreen_app(&next.fg.exe_name)
+                    && next.frames.displayed_fps >= 1.0;
+                if has_active_etw {
+                    no_etw_ticks = 0;
+                    handle_bg.clear_manual_show();
+                } else if handle_bg.settings().hide_on_desktop && !handle_bg.is_manual_show() {
+                    no_etw_ticks = no_etw_ticks.saturating_add(1);
+                    if no_etw_ticks >= AUTO_HIDE_GRACE_TICKS {
+                        no_etw_ticks = 0;
+                        if let Ok(mut prev) = last_fg.lock() {
+                            *prev = ForegroundProcess::default();
+                        }
+                        last_seen_pid.store(0, Ordering::Relaxed);
+                        handle_bg.set_auto_visible(false);
+                        continue;
+                    }
+                } else {
+                    no_etw_ticks = 0;
+                }
 
                 let updated = this.update(cx, |view, cx| {
                     view.data = next;
@@ -831,10 +970,9 @@ impl OverlayView {
         })
         .detach();
 
-        let initial_settings = handle.settings();
         Self {
             data: OverlayData {
-                etw_status: etw_err,
+                etw_status: initial_etw_err,
                 ..Default::default()
             },
             handle,
@@ -1498,9 +1636,12 @@ pub fn open_overlay_window(
     let Some(singleton) = OverlaySingletonGuard::try_acquire() else {
         return false;
     };
-    handle.visible.store(!wait_for_3d, Ordering::SeqCst);
-    handle.waiting_for_3d.store(wait_for_3d, Ordering::SeqCst);
     let initial_settings = handle.settings();
+    let start_hidden = wait_for_3d || initial_settings.hide_on_desktop;
+    handle.visible.store(!start_hidden, Ordering::SeqCst);
+    handle.waiting_for_3d.store(wait_for_3d, Ordering::SeqCst);
+    handle.user_hidden.store(false, Ordering::SeqCst);
+    handle.manual_show.store(false, Ordering::SeqCst);
     let s = initial_settings.scale_factor();
     let (init_w, init_h) = if initial_settings.position.is_bar() {
         (BAR_W * s, BAR_H * s)
@@ -1516,7 +1657,7 @@ pub fn open_overlay_window(
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: None,
             focus: false,
-            show: !wait_for_3d,
+            show: !start_hidden,
             kind: WindowKind::PopUp,
             is_movable: false,
             is_resizable: false,
@@ -1595,6 +1736,7 @@ mod tests {
             OverlaySettings {
                 position: OverlayPosition::TopLeft,
                 scale_pct: 100,
+                ..Default::default()
             },
             1.0,
             mon,
@@ -1603,6 +1745,7 @@ mod tests {
             OverlaySettings {
                 position: OverlayPosition::TopRight,
                 scale_pct: 100,
+                ..Default::default()
             },
             1.0,
             mon,
@@ -1611,6 +1754,7 @@ mod tests {
             OverlaySettings {
                 position: OverlayPosition::BottomLeft,
                 scale_pct: 100,
+                ..Default::default()
             },
             1.0,
             mon,
@@ -1619,6 +1763,7 @@ mod tests {
             OverlaySettings {
                 position: OverlayPosition::BottomRight,
                 scale_pct: 100,
+                ..Default::default()
             },
             1.0,
             mon,
@@ -1637,6 +1782,7 @@ mod tests {
             OverlaySettings {
                 position: OverlayPosition::TopBar,
                 scale_pct: 100,
+                ..Default::default()
             },
             1.0,
             mon,
@@ -1647,6 +1793,7 @@ mod tests {
             OverlaySettings {
                 position: OverlayPosition::BottomBar,
                 scale_pct: 150,
+                ..Default::default()
             },
             1.0,
             mon,
@@ -1669,6 +1816,7 @@ mod tests {
             OverlaySettings {
                 position: OverlayPosition::TopRight,
                 scale_pct: 100,
+                ..Default::default()
             },
             1.0,
             sec,

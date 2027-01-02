@@ -14,17 +14,19 @@ A fast, zero-bloat single executable combining interactive V/F undervolting, ove
     - Drag the curve left/right to adjust **Core Offset** (`5 MHz` steps).
     - Drag the red **Max Clock Cap** curtain from the right edge (`15 MHz` steps; drag back to the right edge to unlock).
     - Live operating point dot plus an optional **Show trail** toggle for recent `(MHz, mV)` history.
-  - **Live Efficiency Tracking**: Displays real-time `FPS / Watt` (e.g. `0.48 (84 FPS / 175 W)`). Clicking **Reset** captures a session-only stock baseline after a brief settle so you can see your live `% vs stock` efficiency gain as you tune (automatically cleared when the active game changes).
+  - **Live Efficiency & PerfCap Guide**: Displays real-time `FPS / Watt` (e.g. `0.48 (84 FPS / 175 W)`) and live NVML **PerfCap** reasons (power, thermal, voltage, or utilization limiters) in a collapsible tuning guide. Clicking **Reset** captures a session-only stock baseline after a brief settle so you can see your live `% vs stock` efficiency gain as you tune (automatically cleared when the active game changes).
 - **Hardware Firmware Fan Control**
   - Edit and upload a **3-point fan curve directly to GPU firmware** (persists even after `nvctl` exits, preserving VBIOS 0-RPM fan stop below P1), with automatic factory curve backup and one-click restore.
   - Also supports **Auto** and **Manual %** fan modes.
 - **Anti-Cheat-Safe Global FPS Limiter**
   - Sets the native driver **Frame Rate Limiter (FRL)** and **Low Latency Mode** via NVAPI DRS—no DLL injection required.
 - **ETW Performance Overlay**
-  - Standalone, click-through transparent HUD (`Ctrl+Shift+O` to toggle, system tray icon) using Windows ETW (`DxgKrnl`) for anti-cheat-safe FPS/frametime measurement with DLSS/Frame Generation flip-plane awareness.
-- **Named Presets & Apply on Startup**
+  - Standalone, click-through transparent HUD (`Ctrl+Shift+O`, system tray icon, or Overlay tab visibility toggle) using Windows ETW (`DxgKrnl`) for anti-cheat-safe FPS/frametime measurement with DLSS/Frame Generation flip-plane awareness.
+  - Configurable **4-corner card** or **1-line Top / Bottom bar** layouts with **100%–200%** scaling, automatic multi-monitor fullscreen tracking and Z-order recovery, and a **Hide on Desktop** option that auto-hides the HUD when no active ETW 3D process is running (polling at 1 Hz while hidden).
+- **Named Presets, Apply on Startup & Boot-Loop Fallback Guard**
   - Save, overwrite, load, and delete named presets (`%APPDATA%\nvctl\<name>.json`).
-  - One-click **Apply on Startup** creates an elevated Windows Scheduled Task that re-applies your active profile on logon *and* wake from sleep.
+  - One-click **Apply on Startup** creates an elevated Windows Scheduled Task that re-applies your active profile on logon *and* wake from sleep (launching the overlay in `--wait-for-3d` mode if enabled).
+  - **Automatic Boot-Loop & Crash Fallback Guard**: Verifies GPU stability for 15 seconds after startup apply, detects mid-apply crashes or rapid reboot loops, and automatically falls back to safe stock clocks/voltage/power while preserving fan curves and FPS limits. Hold **Shift** at startup to bypass performance overrides manually.
 - **Automated Stress Tuning (Optional)**
   - Iterative **FurMark 2** Auto-Tuner for Core OC, Memory OC, Core + Mem, or **V/F Undervolt**—logs every step and automatically recovers to safe clocks if a run crashes or reboots the PC.
 
@@ -92,6 +94,9 @@ nvctl startup disable
 # Launch only the standalone ETW performance overlay (Ctrl+Shift+O to toggle)
 nvctl overlay
 
+# Start overlay hidden on the desktop and auto-show when the first fullscreen 3D app starts
+nvctl overlay --wait-for-3d
+
 # Run V/F undervolt auto-tune using FurMark 2
 nvctl autotune --target efficiency --furmark "C:\Path\To\furmark.exe"
 ```
@@ -108,6 +113,8 @@ All files are stored per-user under `%APPDATA%\nvctl\`:
 | :--- | :--- |
 | `default.json` | Last applied profile (used by **Apply on Startup**) |
 | `<preset>.json` | User-saved named presets |
+| `overlay_settings.json` | Overlay position, scale, and Hide on Desktop preference |
+| `apply_guard.json` | Boot-loop & crash fallback guard state |
 | `factory_curve.json` | One-time backup of your GPU's stock firmware fan curve |
 | `autotune_state.json` / `autotune.log` | Crash-recovery state and step history for Auto-Tune |
 | `last_apply.log` | Result of the most recent profile application |

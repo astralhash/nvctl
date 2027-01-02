@@ -53,6 +53,8 @@ pub struct OverlaySettings {
     pub position: OverlayPosition,
     #[serde(default = "default_overlay_scale_pct")]
     pub scale_pct: u32,
+    #[serde(default)]
+    pub hide_on_desktop: bool,
 }
 
 impl Default for OverlaySettings {
@@ -60,6 +62,7 @@ impl Default for OverlaySettings {
         Self {
             position: OverlayPosition::TopLeft,
             scale_pct: 100,
+            hide_on_desktop: false,
         }
     }
 }
@@ -415,16 +418,19 @@ mod tests {
         let empty: OverlaySettings = serde_json::from_str("{}").expect("empty defaults");
         assert_eq!(empty.position, OverlayPosition::TopLeft);
         assert_eq!(empty.scale_pct, 100);
+        assert!(!empty.hide_on_desktop);
 
         let custom = OverlaySettings {
             position: OverlayPosition::BottomBar,
             scale_pct: 150,
+            hide_on_desktop: true,
         };
         let json = serde_json::to_string(&custom).expect("serialize overlay settings");
         let parsed: OverlaySettings =
             serde_json::from_str(&json).expect("deserialize overlay settings");
         assert_eq!(parsed, custom);
         assert!(parsed.position.is_bar());
+        assert!(parsed.hide_on_desktop);
         assert!((parsed.scale_factor() - 1.5).abs() < 0.001);
     }
 
